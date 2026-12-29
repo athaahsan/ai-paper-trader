@@ -7,7 +7,7 @@ import { ActivityTable, Allocation, Decision, Stat } from './components/Panels'
 import RunDetails from './components/RunDetails'
 import { Indicators, Strategy } from './components/Views'
 import { useClock, useMarket, useTrader } from './hooks/useTrader'
-import { age, apiCost, baseAsset, decimalText, equityPoints, isRunStale, marketQuote, money, percent, portfolio, runTime, tradeCount } from './lib/portfolio'
+import { age, apiCost, baseAsset, decimalText, equityPoints, isRunStale, marketQuote, modelName, money, percent, portfolio, runTime, tradeCount } from './lib/portfolio'
 import './App.css'
 
 const MarketChart = lazy(() => import('./components/MarketChart'))
@@ -43,6 +43,18 @@ export default function App() {
   const stale = isRunStale(latest, session, now)
   const pnlTone = values.pnl === null ? '' : values.pnl >= 0 ? 'positive' : 'negative'
   const go = next => { setView(next); setMenu(false); window.scrollTo({ top: 0, behavior: 'smooth' }) }
+  const model = modelName(latest?.model_id)
+  const freeGoogleTier = Boolean(latest && model.startsWith('google/') && costs?.openrouterCost === 0 && !costs?.missingOpenrouterCosts)
+  const aiCostDetail = <>
+    {model && <>{latest?.model_id && model !== latest.model_id
+      ? <Hint text={latest.model_id}><span className="stat-model">{model}</span></Hint>
+      : <span className="stat-model">{model}</span>}{' · '}</>}
+    {costs?.missingOpenrouterCosts
+      ? `${costs.missingOpenrouterCosts} runs have no recorded cost`
+      : freeGoogleTier
+        ? <>Free access via <a href="https://aistudio.google.com/" target="_blank" rel="noreferrer" className="stat-link">Google AI Studio</a> (up to 10,000 req/day)</>
+        : 'Since session start · API expense'}
+  </>
   const syncing = trader.refreshing || (trader.configured && trader.hours !== hours && !trader.error)
   return <div className="app-shell">
     <a className="skip-link" href="#main-content">Skip to content</a>
@@ -66,7 +78,7 @@ export default function App() {
           <Stat label={asset ? `${asset} holdings` : 'Asset holdings'} value={decimalText(values.asset)}
             detail={values.assetValue === null ? 'Awaiting valuation' : `${money(values.assetValue)} at current valuation`} icon={Coins} />
         </div>
-          <div className="costs-grid" aria-label="Session costs"><Stat label="Cumulative trading fees" value={money(costs?.tradingFees, 4)} suffix="USDT" detail="Includes fees from forced sales" icon={Receipt} /><Stat label="Recorded OpenRouter cost" value={apiCost(costs?.openrouterCost)} suffix="USD" detail={costs?.missingOpenrouterCosts ? `Since session start · ${costs.missingOpenrouterCosts} runs have no recorded cost` : 'Since session start · API expense'} icon={Zap} /></div>
+          <div className="costs-grid" aria-label="Session costs"><Stat label="Cumulative trading fees" value={money(costs?.tradingFees, 4)} suffix="USDT" detail="Includes fees from forced sales" icon={Receipt} /><Stat label="AI cost" value={apiCost(costs?.openrouterCost)} suffix="USD" detail={aiCostDetail} icon={Zap} /></div>
           <div className="primary-grid"><section className="panel performance-panel"><div className="panel-heading"><div><h2>Portfolio performance</h2><p>Value over time, including recorded fees</p></div><div className="range-tabs" aria-label="Time range">{[[6, '6H'], [24, '24H'], [168, '7D']].map(([value, label]) => <button key={value} aria-pressed={hours === value} className={hours === value ? 'active' : ''} onClick={() => setHours(value)}>{label}</button>)}</div></div><div className="chart-summary"><span className="legend-line" /> Portfolio value <span className="chart-currency">USDT</span>{syncing && <span className="chart-updating">Updating…</span>}</div><EquityChart points={points} loading={trader.loading} /><div className="chart-footer"><span><span className="small-circle orange-dot" /> {points.length ? 'Recorded valuations + latest available value' : 'Waiting for recorded valuations'}</span><span>UTC</span></div></section><Decision run={latest} session={session} now={now} onDetails={setSelected} /></div>
           {latest && <Suspense fallback={<div className="panel panel-heading">Loading market chart…</div>}>
             <MarketChart key={`${session.id}:${session.timeframe}`} active={latest.symbol} rows={trader.events} timeframe={session.timeframe} />

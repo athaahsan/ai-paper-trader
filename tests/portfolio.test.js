@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  baseAsset, costTotals, decimalText, equityPoints, marketQuote, modelInputs,
-  portfolio, tradeCount, unitPrice,
+  baseAsset, coinIconUrls, costTotals, decimalText, equityPoints, marketQuote, modelInputs,
+  modelName, portfolio, tradeCount, unitPrice,
 } from '../src/lib/portfolio.js'
 
 const session = { initial_cash_usdt: '1000' }
@@ -68,4 +68,13 @@ test('preserve small prices, signed indicators and numeric asset prefixes', () =
   assert.equal(unitPrice(null), '—')
   assert.equal(decimalText(-7.68605844e-11), '-0.0000000000768605844')
   assert.equal(baseAsset('1000SATSUSDT'), '1000SATS')
+  assert.equal(modelName('google/gemini-decision-2-20261215'), 'google/gemini-decision-2')
+  assert.equal(modelName('~google/gemini-decision-latest'), 'google/gemini-decision-latest')
+  assert.equal(modelName(null), '')
+  assert.deepEqual(coinIconUrls('PUMP'), [
+    'https://bin.bnbstatic.com/static/assets/logos/PUMP.png',
+    'https://assets.coincap.io/assets/icons/pump@2x.png',
+  ])
+  assert.equal(coinIconUrls('1000PEPE').length, 4)
+  assert.deepEqual(coinIconUrls(''), [])
 })

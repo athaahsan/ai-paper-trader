@@ -1,6 +1,18 @@
+import { useState } from 'react'
 import { Coins, Radar } from 'lucide-react'
 import { Hint } from './Controls'
-import { age, baseAsset, dateTime, inputTime, percent, unitPrice } from '../lib/portfolio'
+import { age, baseAsset, coinIconUrls, dateTime, inputTime, percent, unitPrice } from '../lib/portfolio'
+
+function CoinIcon({ asset }) {
+  const urls = coinIconUrls(asset)
+  const [index, setIndex] = useState(0)
+  const src = urls[index]
+  if (!src) return <span className="asset-icon"><Coins size={20} /></span>
+  return <span className="asset-icon has-logo">
+    <img src={src} alt={`${asset} logo`} referrerPolicy="no-referrer" decoding="async"
+      onError={() => setIndex(i => i + 1)} />
+  </span>
+}
 
 export function Ranking({ run }) {
   const leaders = run?.indicators?.top_gainers_24h
@@ -30,7 +42,7 @@ export default function Market({ run, session, quote, fresh, now }) {
   const asset = baseAsset(run.symbol)
   return <div className="market-block">
     <div className="market-strip">
-      <div className="market-identity"><span className="asset-icon"><Coins size={20} /></span>
+      <div className="market-identity"><CoinIcon key={asset} asset={asset} />
         <div><strong>{asset} / USDT</strong><small>Binance spot</small></div>
       </div>
       <div className="market-price">

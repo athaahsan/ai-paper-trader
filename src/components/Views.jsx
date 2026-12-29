@@ -1,5 +1,5 @@
 import { CircleHelp, Code2, Database, ShieldCheck, SlidersHorizontal, Zap } from 'lucide-react'
-import { amount, candleStatus, dateTime, decimalText, inputTime, modelInputs, money, number } from '../lib/portfolio'
+import { amount, candleStatus, dateTime, decimalText, inputTime, modelInputs, modelName, money, number } from '../lib/portfolio'
 import { Empty } from './Panels'
 
 const indicatorLabels = {
@@ -37,7 +37,7 @@ export function Strategy({ session, run }) {
     ['06', 'Size and record', min === null || max === null ? 'Qualifying trades use the sizing rules saved with the session.' : `A qualifying signal uses ${(min * 100).toFixed(0)}–${(max * 100).toFixed(0)}% of available cash for a buy, or current holdings for a sell. Higher confidence means a larger trade. Buys use a fresh ask and sells use a fresh bid.`],
   ].map(([step, title, description]) => <div className="strategy-step" key={step}><span>{step}</span><div><h3>{title}</h3><p>{description}</p></div></div>)}</section>
   <section className="panel settings-card"><div className="panel-heading"><h2>Current session</h2><ShieldCheck size={16} /></div><dl>{[
-    ['Active pair', run?.symbol || 'Awaiting first run'], ['Timeframe', session?.timeframe || '—'], ['Trade range', min === null || max === null ? '—' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum trade', money(session?.minimum_trade_usdt)], ['Fee rate', session ? `${amount(number(session.fee_rate) * 100, 2)}%` : '—'], ['Recorded model', run?.model_id || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
+    ['Active pair', run?.symbol || 'Awaiting first run'], ['Timeframe', session?.timeframe || '—'], ['Trade range', min === null || max === null ? '—' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum trade', money(session?.minimum_trade_usdt)], ['Fee rate', session ? `${amount(number(session.fee_rate) * 100, 2)}%` : '—'], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
   ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><p className="panel-footnote">Normal trades also follow Binance quantity and trade value limits. A signal can be skipped if the balance is too small.</p></section>
-  <div className="strategy-note"><CircleHelp size={18} /><p>This is a public paper-trading portfolio. Trades are simulated and no real orders are placed. Performance includes recorded fees. Portfolio values are in USDT. OpenRouter costs are tracked separately in USD.</p></div></div>
+  <div className="strategy-note"><CircleHelp size={18} /><p>This is a public paper-trading portfolio. Trades are simulated and no real orders are placed. Performance includes recorded fees. Portfolio values are in USDT. AI costs are tracked separately in USD.</p></div></div>
 }

@@ -113,6 +113,22 @@ export function baseAsset(symbol) {
   return symbol?.endsWith('USDT') ? symbol.slice(0, -4) : ''
 }
 
+export function coinIconUrls(asset) {
+  const clean = typeof asset === 'string' ? asset.trim().toUpperCase() : ''
+  if (!/^[A-Z0-9]+$/.test(clean)) return []
+  const stripped = clean.replace(/^\d+/, '')
+  const tickers = stripped && stripped !== clean ? [clean, stripped] : [clean]
+  return tickers.flatMap(ticker => [
+    `https://bin.bnbstatic.com/static/assets/logos/${ticker}.png`,
+    `https://assets.coincap.io/assets/icons/${ticker.toLowerCase()}@2x.png`,
+  ])
+}
+
+export function modelName(value) {
+  if (typeof value !== 'string') return ''
+  return value.trim().replace(/^~/, '').replace(/-\d{8}$/, '')
+}
+
 // Keep the significant digits in small prices, quantities and MACD readings.
 export function decimalText(value, minimum = 0) {
   const parsed = number(value)

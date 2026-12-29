@@ -57,7 +57,9 @@ h1 { font-size: clamp(25px, 2.3vw, 34px); font-weight: 500; letter-spacing: -1.1
 .error-notice p { color: #c2999b; overflow-wrap: anywhere; }
 .market-strip { display: flex; align-items: center; gap: 30px; border: 1px solid var(--line); border-radius: 8px; padding: 17px 22px; background: linear-gradient(110deg, #1b1b1b 0%, #151618 60%); margin-bottom: 26px; }
 .market-identity { display: flex; gap: 11px; align-items: center; }
-.asset-icon { display: grid; place-items: center; border-radius: 50%; width: 35px; height: 35px; flex-shrink: 0; color: #171719; background: #e8a26a; }
+.asset-icon { display: grid; place-items: center; border-radius: 50%; width: 35px; height: 35px; flex-shrink: 0; color: #171719; background: #e8a26a; overflow: hidden; }
+.asset-icon.has-logo { background: #1e2024; border: 1px solid #2e3138; }
+.asset-icon img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .market-identity strong { font-size: 13px; font-weight: 550; }
 
 .market-identity small { color: #8f929b; display: block; font-size: 10px; margin-top: 5px; }
@@ -78,6 +80,9 @@ h1 { font-size: clamp(25px, 2.3vw, 34px); font-weight: 500; letter-spacing: -1.1
 .stat-value { font: 500 clamp(19px, 1.85vw, 28px) var(--mono); letter-spacing: -1px; margin: 16px 0 10px; white-space: nowrap; }
 .stat-value > span { color: #838791; font: 9px 'DM Sans', sans-serif; margin-left: 5px; letter-spacing: 0; }
 .stat-detail { font-size: 9px; color: #878b96; line-height: 1.6; }
+.stat-model { font-family: var(--mono); color: #c5c6ce; }
+.stat-link { color: #efad7d; text-decoration: underline; text-decoration-color: #efad7d66; text-underline-offset: 2px; }
+.stat-link:hover { color: #f6c49d; text-decoration-color: currentColor; }
 .positive, .buy { color: var(--green); }
 .negative, .sell { color: var(--red); }
 .primary-grid, .secondary-grid { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; margin-bottom: 24px; }

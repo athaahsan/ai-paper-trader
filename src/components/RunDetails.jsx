@@ -42,7 +42,7 @@ export default function RunDetails({ run, onClose }) {
       ['Record saved', run.recorded_at ? `${dateTime(run.recorded_at)} UTC` : 'Not recorded'],
       ['Buy probability', number(run.buy_probability) === null ? '—' : `${amount(number(run.buy_probability) * 100, 2)}%`], ['Sell probability', number(run.sell_probability) === null ? '—' : `${amount(number(run.sell_probability) * 100, 2)}%`],
       [`${asset} quantity`, decimalText(run.quantity_asset)], ['Fill price', unitPrice(run.fill_price)], ['Trade value', money(run.notional_usdt)], [`${asset} trade fee`, run.fee_asset ? `${decimalText(run.fee_amount)} ${run.fee_asset}` : '—'],
-      ['Total run fees · USDT', decimalText(run.fee_equivalent_usdt)], ['OpenRouter cost · USD', apiCost(run.openrouter_cost_usd)],
+      ['Total run fees · USDT', decimalText(run.fee_equivalent_usdt)], ['AI cost · USD', apiCost(run.openrouter_cost_usd)],
       ['Cash before decision', money(run.cash_before)], ['Cash after decision', money(run.cash_after)], [`${asset} before`, decimalText(run.asset_before)], [`${asset} after`, decimalText(run.asset_after)], ['Quote observed', run.quote_observed_at ? `${dateTime(run.quote_observed_at)} UTC` : '—'], ['Mark price', unitPrice(run.mark_price)],
     ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     {Object.keys(inputs).length > 0 && <><details className="raw-payload"><summary><Code2 size={15} /> Exact model inputs <ChevronDown size={15} /></summary><pre>{JSON.stringify(inputs, null, 2)}</pre></details>
