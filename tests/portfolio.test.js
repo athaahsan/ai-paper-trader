@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   baseAsset, coinIconUrls, costTotals, decimalText, equityPoints, marketQuote, modelInputs,
-  modelName, portfolio, rankingWindow, topGainersList, tradeCount, unitPrice,
+  modelName, portfolio, rankingWindow, relativeLead, switchLeadThreshold, topGainersList, tradeCount, unitPrice,
 } from '../src/lib/portfolio.js'
 
 const session = { initial_cash_usdt: '1000' }
@@ -62,6 +62,11 @@ test('ranking and timing metadata stay outside model inputs', () => {
     top_gainers: [{ symbol: 'PUMPUSDT', change_percent: 4 }],
     top_gainers_window: '8h',
     top_gainers_24h: [],
+    switch_lead_threshold: 0.05,
+    leader_relative_lead: 0.0424,
+    active_pair_rank: 4,
+    active_pair_change_percent: 3.8,
+    active_pair_market_cap_rank: 26,
     snapshot_at: 'time',
     last_candle_is_closed: false,
     candle_open_at: 'time',
@@ -69,6 +74,8 @@ test('ranking and timing metadata stay outside model inputs', () => {
   assert.deepEqual(modelInputs({ indicators }), {})
   assert.deepEqual(modelInputs({ indicators: { ...indicators, ema_20: 1e-8 } }), { ema_20: 1e-8 })
   assert.equal(rankingWindow({ indicators }), '8h')
+  assert.equal(switchLeadThreshold({ indicators }), 0.05)
+  assert.equal(relativeLead({ indicators }), 0.0424)
   assert.equal(topGainersList({ indicators })[0].symbol, 'PUMPUSDT')
   assert.equal(rankingWindow({ indicators: { top_gainers_24h: [{ symbol: 'SOLUSDT' }] } }), '24h')
 })

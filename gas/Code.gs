@@ -4,6 +4,7 @@
 const CONFIG = {
   TIMEFRAME: '5m',
   RANK_WINDOW: '8h',
+  SWITCH_LEAD_THRESHOLD: 0.05, // Switch when #1 leads the active pair by at least 5% relative gain.
   CAP_CACHE_MS: 60 * 60 * 1000,
   MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
   BINANCE_URL: 'https://data-api.binance.vision',
@@ -45,9 +46,10 @@ function runPaperTrader() {
     }
     // A HOLD or a zero balance does not reset the active pair.
     const symbolInfo = new Map();
-    const leaders = topGainers(props.coinGeckoKey, symbolInfo);
-    symbol = latest && leaders.some(t => t.symbol === latest.symbol)
-      ? latest.symbol : leaders[0].symbol;
+    const ranked = rankGainers(props.coinGeckoKey, symbolInfo);
+    const leaders = ranked.slice(0, 3);
+    const selection = selectActivePair(ranked, latest ? latest.symbol : null, CONFIG.SWITCH_LEAD_THRESHOLD);
+    symbol = selection.symbol;
 
     let snapshot;
     try {
@@ -58,6 +60,11 @@ function runPaperTrader() {
       indicators = {
         top_gainers: leaders,
         top_gainers_window: CONFIG.RANK_WINDOW,
+        switch_lead_threshold: CONFIG.SWITCH_LEAD_THRESHOLD,
+        leader_relative_lead: selection.relativeLead,
+        active_pair_rank: selection.activeRank,
+        active_pair_change_percent: selection.activeChangePercent,
+        active_pair_market_cap_rank: selection.activeMarketCapRank,
         snapshot_at: new Date(snapshot.observedAt).toISOString(),
         candle_open_at: new Date(last.openTime).toISOString(),
         last_candle_is_closed: last.closeTime + 1 <= snapshot.observedAt,
@@ -315,7 +322,7 @@ function rankingWindow(windowSize) {
   return value;
 }
 
-function topGainers(coinGeckoKey, symbolMap) {
+function rankGainers(coinGeckoKey, symbolMap) {
   const windowSize = rankingWindow(CONFIG.RANK_WINDOW);
   const ranks = topMarketCaps(coinGeckoKey);
   const exchange = binanceJson('/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
@@ -348,7 +355,61 @@ function topGainers(coinGeckoKey, symbolMap) {
   });
   ranked.sort((a, b) => b.change_percent - a.change_percent ||
     (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
-  return ranked.slice(0, 3);
+  return ranked;
+}
+
+function topGainers(coinGeckoKey, symbolMap) {
+  return rankGainers(coinGeckoKey, symbolMap).slice(0, 3);
+}
+
+function selectActivePair(ranked, latestSymbol, threshold) {
+  if (!Array.isArray(ranked) || !ranked.length) throw new Error('No ranked pairs available');
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0) {
+    throw new Error('Invalid switch lead threshold: ' + threshold);
+  }
+  const leader = ranked[0];
+  if (!latestSymbol) {
+    return {
+      symbol: leader.symbol,
+      activeRank: 1,
+      activeChangePercent: leader.change_percent,
+      activeMarketCapRank: leader.market_cap_rank,
+      relativeLead: 0,
+    };
+  }
+  const currentIndex = ranked.findIndex(item => item.symbol === latestSymbol);
+  // Active pair fell out of CoinGecko top 100 or is no longer trading on Binance Spot USDT.
+  if (currentIndex < 0) {
+    return {
+      symbol: leader.symbol,
+      activeRank: 1,
+      activeChangePercent: leader.change_percent,
+      activeMarketCapRank: leader.market_cap_rank,
+      relativeLead: null,
+    };
+  }
+  const current = ranked[currentIndex];
+  if (current.symbol === leader.symbol) {
+    return {
+      symbol: current.symbol,
+      activeRank: 1,
+      activeChangePercent: current.change_percent,
+      activeMarketCapRank: current.market_cap_rank,
+      relativeLead: 0,
+    };
+  }
+  const leaderFactor = 1 + leader.change_percent / 100;
+  const currentFactor = 1 + current.change_percent / 100;
+  const lead = currentFactor <= 0 ? Infinity : leaderFactor / currentFactor - 1;
+  const switched = lead + 1e-12 >= threshold;
+  const chosen = switched ? leader : current;
+  return {
+    symbol: chosen.symbol,
+    activeRank: switched ? 1 : currentIndex + 1,
+    activeChangePercent: chosen.change_percent,
+    activeMarketCapRank: chosen.market_cap_rank,
+    relativeLead: Number.isFinite(lead) ? r4(lead) : null,
+  };
 }
 
 function rotateOut(symbol, balances, feeRate, symbolInfo) {

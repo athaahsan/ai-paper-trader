@@ -91,10 +91,24 @@ export function rankingWindow(run) {
   return run?.indicators?.top_gainers_window || (run?.indicators?.top_gainers_24h ? '24h' : null)
 }
 
+export function switchLeadThreshold(run) {
+  const value = number(run?.indicators?.switch_lead_threshold)
+  return value !== null && value >= 0 ? value : null
+}
+
+export function relativeLead(run) {
+  return number(run?.indicators?.leader_relative_lead)
+}
+
 // These saved metadata fields are not sent to the model by the GAS.
 export function modelInputs(run) {
   return Object.fromEntries(Object.entries(run?.indicators || {}).filter(([key]) =>
-    !['snapshot_at', 'candle_open_at', 'last_candle_is_closed', 'top_gainers', 'top_gainers_window', 'top_gainers_24h'].includes(key)))
+    ![
+      'snapshot_at', 'candle_open_at', 'last_candle_is_closed',
+      'top_gainers', 'top_gainers_window', 'top_gainers_24h',
+      'switch_lead_threshold', 'leader_relative_lead',
+      'active_pair_rank', 'active_pair_change_percent', 'active_pair_market_cap_rank',
+    ].includes(key)))
 }
 
 export function isRunStale(run, session, now) {

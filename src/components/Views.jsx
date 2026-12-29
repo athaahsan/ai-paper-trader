@@ -1,5 +1,5 @@
 import { CircleHelp, Code2, Database, ShieldCheck, SlidersHorizontal, Zap } from 'lucide-react'
-import { amount, candleStatus, dateTime, decimalText, inputTime, modelInputs, modelName, money, number, rankingWindow } from '../lib/portfolio'
+import { amount, candleStatus, dateTime, decimalText, inputTime, modelInputs, modelName, money, number, rankingWindow, switchLeadThreshold } from '../lib/portfolio'
 import { Empty } from './Panels'
 
 const indicatorLabels = {
@@ -29,16 +29,18 @@ export function Strategy({ session, run }) {
   const threshold = number(session?.probability_threshold)
   const min = number(session?.min_trade_fraction), max = number(session?.max_trade_fraction)
   const windowLabel = rankingWindow(run) || '8h'
+  const leadThreshold = switchLeadThreshold(run) ?? 0.05
+  const leadLabel = `${Number((leadThreshold * 100).toFixed(2))}%`
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
-    ['01', 'Select the pair', `Each run starts with CoinGecko’s top 100 by market cap, including stablecoins. It ranks available Binance Spot USDT pairs by their rolling ${windowLabel} percentage change. The trader starts with the leader and keeps the pair while it ranks in the top three, even with zero holdings.`],
-    ['02', 'Switch when the pair leaves the top three', 'The trader sells the entire old position at the bid, deducts the fee and evaluates the new leader in the same run. This forced sale bypasses the confidence threshold, trade sizing and order minimums.'],
+    ['01', 'Select the pair', `Each run starts with CoinGecko’s top 100 by market cap, including stablecoins. It ranks available Binance Spot USDT pairs by their rolling ${windowLabel} percentage change. The trader starts with the #1 leader and keeps that pair until #1 pulls at least ${leadLabel} ahead in relative gain, even with zero holdings.`],
+    ['02', `Switch when #1 leads by ${leadLabel}+`, `Relative lead is calculated as (1 + leader gain) ÷ (1 + active gain) − 1. When it reaches ${leadLabel} (or the active pair drops out of CoinGecko’s top 100), the trader sells the entire old position at the bid, deducts the fee and evaluates the new leader in the same run. This forced sale bypasses the confidence threshold, trade sizing and order minimums.`],
     ['03', 'Read the market', `Google Apps Script calculates indicators from ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles, including the current forming candle at capture time. The script requires at least 300 candles to calculate the indicators.`],
     ['04', 'Ask Gemini', 'Gemini receives the technical indicators for the selected pair and returns buy and sell probabilities. The ranking stays separate from the model inputs.'],
     ['05', 'Check confidence', threshold === null ? 'The session defines the minimum confidence required to trade.' : `A signal must reach ${(threshold * 100).toFixed(0)}% confidence. Otherwise, the portfolio holds.`],
     ['06', 'Size and record', min === null || max === null ? 'Qualifying trades use the sizing rules saved with the session.' : `A qualifying signal uses ${(min * 100).toFixed(0)}–${(max * 100).toFixed(0)}% of available cash for a buy, or current holdings for a sell. Higher confidence means a larger trade. Buys use a fresh ask and sells use a fresh bid.`],
   ].map(([step, title, description]) => <div className="strategy-step" key={step}><span>{step}</span><div><h3>{title}</h3><p>{description}</p></div></div>)}</section>
   <section className="panel settings-card"><div className="panel-heading"><h2>Current session</h2><ShieldCheck size={16} /></div><dl>{[
-    ['Active pair', run?.symbol || 'Awaiting first run'], ['Timeframe', session?.timeframe || '—'], ['Trade range', min === null || max === null ? '—' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum trade', money(session?.minimum_trade_usdt)], ['Fee rate', session ? `${amount(number(session.fee_rate) * 100, 2)}%` : '—'], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
+    ['Active pair', run?.symbol || 'Awaiting first run'], ['Timeframe', session?.timeframe || '—'], ['Switch lead', `${leadLabel} relative`], ['Trade range', min === null || max === null ? '—' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum trade', money(session?.minimum_trade_usdt)], ['Fee rate', session ? `${amount(number(session.fee_rate) * 100, 2)}%` : '—'], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
   ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><p className="panel-footnote">Normal trades also follow Binance quantity and trade value limits. A signal can be skipped if the balance is too small.</p></section>
   <div className="strategy-note"><CircleHelp size={18} /><p>This is a public paper-trading portfolio. Trades are simulated and no real orders are placed. Performance includes recorded fees. Portfolio values are in USDT. AI costs are tracked separately in USD.</p></div></div>
 }

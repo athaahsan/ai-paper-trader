@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
 import { CoinIcon } from './Market'
-import { age, amount, baseAsset, dateTime, decimalText, hasExit, isRunStale, money, number, rankingWindow, reasonLabels, runTime, topGainersList, unitPrice } from '../lib/portfolio'
+import { age, amount, baseAsset, dateTime, decimalText, hasExit, isRunStale, money, number, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function Badge({ action }) { return <span className={`badge ${String(action || 'waiting').toLowerCase()}`}>{action || 'WAITING'}</span> }
 export function Empty({ title, children, icon: Icon = Activity }) { return <div className="empty"><Icon size={30} strokeWidth={1.2} /><h3>{title}</h3><p>{children}</p></div> }
@@ -43,13 +43,16 @@ function exportRuns(runs) {
     'sell_probability', 'fill_price', 'quantity_asset', 'notional_usdt', 'fee_asset', 'fee_amount',
     'fee_equivalent_usdt', 'openrouter_cost_usd', 'cash_before', 'asset_before', 'cash_after', 'asset_after',
     'mark_price', 'model_id', 'skip_reason', 'error_code', ...rotationFields.map(key => 'rotation_' + key),
-    'top_gainers_window', 'top_gainers']
+    'top_gainers_window', 'switch_lead_threshold', 'leader_relative_lead', 'active_pair_rank', 'top_gainers']
   const escape = value => { const text = String(value ?? ''); return `"${(/^[=+@-]/.test(text) ? "'" + text : text).replaceAll('"', '""')}"` }
   const text = [fields.join(','), ...runs.map(run => {
     const record = { ...run, decision_at: runTime(run), snapshot_at: run.indicators?.snapshot_at,
       candle_open_at: run.indicators?.candle_open_at, last_candle_is_closed: run.indicators?.last_candle_is_closed }
     for (const key of rotationFields) record['rotation_' + key] = run.rotation?.[key]
     record.top_gainers_window = rankingWindow(run)
+    record.switch_lead_threshold = switchLeadThreshold(run)
+    record.leader_relative_lead = relativeLead(run)
+    record.active_pair_rank = run.indicators?.active_pair_rank
     record.top_gainers = JSON.stringify(topGainersList(run))
     return fields.map(field => escape(record[field])).join(',')
   })].join('\r\n')

@@ -101,7 +101,7 @@ test('duplicate checks within the same 5m candle skip ranking and candle downloa
   gas.latestRun = () => ({
     symbol: 'OLDUSDT', cash_after: '900', asset_after: '1', candle_close_at: '2026-12-29T12:05:00Z',
   })
-  gas.topGainers = () => { checks++; return [{ symbol: 'NEWUSDT' }] }
+  gas.rankGainers = () => { checks++; return [{ symbol: 'NEWUSDT', change_percent: 10, market_cap_rank: 5 }] }
   gas.candleSnapshot = () => { candles++; throw new Error('Reached next candle') }
   gas.runPaperTrader()
   gas.now += 120000
@@ -203,4 +203,41 @@ test('binanceJson retries HTTP 418 and 429 up to twice, but fails immediately on
   } }
   assert.throws(() => gas.binanceJson('/api/v3/ticker/price?symbol=BTCUSDT'), /HTTP 418: IP banned/)
   assert.equal(calls, 3)
+})
+
+test('selectActivePair switches only when #1 leads by at least the relative threshold or active leaves top 100', () => {
+  const gas = sandbox()
+  const ranked = [
+    { symbol: 'STRKUSDT', change_percent: 8.893, market_cap_rank: 98 },
+    { symbol: 'SOLUSDT', change_percent: 4.465, market_cap_rank: 7 },
+    { symbol: 'ZECUSDT', change_percent: 3.418, market_cap_rank: 11 },
+    { symbol: 'NEARUSDT', change_percent: 3.8, market_cap_rank: 26 },
+    { symbol: 'ETHUSDT', change_percent: -5, market_cap_rank: 2 },
+  ]
+  // First run picks #1
+  assert.deepEqual({ ...gas.selectActivePair(ranked, null, 0.05) }, {
+    symbol: 'STRKUSDT', activeRank: 1, activeChangePercent: 8.893, activeMarketCapRank: 98, relativeLead: 0,
+  })
+  // #2 trailing by 4.24% (< 5%) stays active
+  assert.deepEqual({ ...gas.selectActivePair(ranked, 'SOLUSDT', 0.05) }, {
+    symbol: 'SOLUSDT', activeRank: 2, activeChangePercent: 4.465, activeMarketCapRank: 7, relativeLead: 0.0424,
+  })
+  // #4 outside top 3 but trailing by 4.91% (< 5%) STILL stays active with its rank recorded
+  assert.deepEqual({ ...gas.selectActivePair(ranked, 'NEARUSDT', 0.05) }, {
+    symbol: 'NEARUSDT', activeRank: 4, activeChangePercent: 3.8, activeMarketCapRank: 26, relativeLead: 0.0491,
+  })
+  // #5 trailing by 14.62% (>= 5%) switches to #1
+  assert.deepEqual({ ...gas.selectActivePair(ranked, 'ETHUSDT', 0.05) }, {
+    symbol: 'STRKUSDT', activeRank: 1, activeChangePercent: 8.893, activeMarketCapRank: 98, relativeLead: 0.1462,
+  })
+  // Exact 5% boundary switches
+  const exact = [
+    { symbol: 'AAAUSDT', change_percent: 15.5, market_cap_rank: 1 },
+    { symbol: 'BBBUSDT', change_percent: 10, market_cap_rank: 2 },
+  ]
+  assert.equal(gas.selectActivePair(exact, 'BBBUSDT', 0.05).symbol, 'AAAUSDT')
+  // Pair dropped out of Top 100 switches immediately with null lead
+  assert.deepEqual({ ...gas.selectActivePair(ranked, 'OLDUSDT', 0.05) }, {
+    symbol: 'STRKUSDT', activeRank: 1, activeChangePercent: 8.893, activeMarketCapRank: 98, relativeLead: null,
+  })
 })
