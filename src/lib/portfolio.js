@@ -124,12 +124,12 @@ export function baseAsset(symbol) {
 
 export function coinIconUrls(asset) {
   const clean = typeof asset === 'string' ? asset.trim().toUpperCase() : ''
-  if (!/^[A-Z0-9]+$/.test(clean)) return []
+  if (!/^[\p{L}\p{N}]+$/u.test(clean)) return []
   const stripped = clean.replace(/^\d+/, '')
   const tickers = stripped && stripped !== clean ? [clean, stripped] : [clean]
   return tickers.flatMap(ticker => [
-    `https://bin.bnbstatic.com/static/assets/logos/${ticker}.png`,
-    `https://assets.coincap.io/assets/icons/${ticker.toLowerCase()}@2x.png`,
+    `https://bin.bnbstatic.com/static/assets/logos/${encodeURIComponent(ticker)}.png`,
+    `https://assets.coincap.io/assets/icons/${encodeURIComponent(ticker.toLowerCase())}@2x.png`,
   ])
 }
 

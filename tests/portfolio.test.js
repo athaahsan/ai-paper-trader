@@ -85,6 +85,9 @@ test('preserve small prices, signed indicators and numeric asset prefixes', () =
     'https://bin.bnbstatic.com/static/assets/logos/PUMP.png',
     'https://assets.coincap.io/assets/icons/pump@2x.png',
   ])
+  assert.equal(coinIconUrls('币安人生')[0],
+    'https://bin.bnbstatic.com/static/assets/logos/%E5%B8%81%E5%AE%89%E4%BA%BA%E7%94%9F.png')
   assert.equal(coinIconUrls('1000PEPE').length, 4)
   assert.deepEqual(coinIconUrls(''), [])
+  assert.deepEqual(coinIconUrls('../BTC'), [])
 })
