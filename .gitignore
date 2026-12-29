@@ -23,8 +23,9 @@ dist-ssr
 *.sln
 *.sw?
 
-# Local Netlify folder
+# Local Netlify & Supabase CLI folders
 .netlify
+supabase/.temp
 
 # Local environment values
 .env

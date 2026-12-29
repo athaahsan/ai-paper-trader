@@ -85,7 +85,7 @@ export function candleStatus(run) {
 // These saved metadata fields are not sent to the model by the GAS.
 export function modelInputs(run) {
   return Object.fromEntries(Object.entries(run?.indicators || {}).filter(([key]) =>
-    !['snapshot_at', 'candle_open_at', 'last_candle_is_closed'].includes(key)))
+    !['snapshot_at', 'candle_open_at', 'last_candle_is_closed', 'top_gainers_24h'].includes(key)))
 }
 
 export function isRunStale(run, session, now) {
@@ -99,8 +99,8 @@ export function isRunStale(run, session, now) {
 }
 
 export const reasonLabels = {
-  no_cash: 'No cash available', no_btc: 'No BTC available',
-  below_minimum_quantity: 'Below the minimum BTC quantity',
+  no_cash: 'No cash available', no_asset: 'No holdings in this asset',
+  below_minimum_quantity: 'Below the minimum asset quantity',
   below_minimum_trade: 'Below the minimum trade value',
   below_exchange_minimum_notional: 'Below the exchange minimum trade value',
   above_exchange_maximum_quantity: 'Above the exchange quantity limit',
@@ -109,32 +109,62 @@ export const reasonLabels = {
   invalid_model_response: 'Invalid model response', market_data_failed: 'Market quote unavailable',
 }
 
-export function portfolio(session, latest, firstValuation, quote) {
-  if (!session) return { cash: null, btc: null, price: null, equity: null, pnl: null, returnPercent: null, btcValue: null, allocation: null }
-  const cash = number(latest ? latest.cash_after : session.initial_cash_usdt)
-  const btc = number(latest ? latest.btc_after : session.initial_btc)
-  const price = number(quote?.price)
-  const btcValue = btc === 0 ? 0 : btc !== null && price !== null ? btc * price : null
-  const equity = cash !== null && btcValue !== null ? cash + btcValue : null
-  const initialBtc = number(session.initial_btc)
-  const initialCash = number(session.initial_cash_usdt)
-  const startPrice = number(firstValuation?.mark_price)
-  const baseline = initialCash !== null && initialBtc !== null
-    ? initialBtc === 0 ? initialCash : startPrice !== null ? initialCash + initialBtc * startPrice : null
+export function baseAsset(symbol) {
+  return symbol?.endsWith('USDT') ? symbol.slice(0, -4) : ''
+}
+
+// Keep the significant digits in small prices, quantities and MACD readings.
+export function decimalText(value, minimum = 0) {
+  const parsed = number(value)
+  if (parsed === null) return '—'
+  if (parsed !== 0 && Math.abs(parsed) < 1e-16) return String(parsed)
+  return new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: minimum, maximumFractionDigits: 20,
+  }).format(parsed)
+}
+
+export function unitPrice(value) {
+  return number(value) === null ? '—' : '$' + decimalText(value, 2)
+}
+
+export function hasExit(run) {
+  return number(run.rotation?.quantity) > 0
+}
+
+export function tradeCount(runs) {
+  return runs.reduce((count, run) =>
+    count + Number(hasExit(run)) + Number(run.action === 'BUY' || run.action === 'SELL'), 0)
+}
+
+export function marketQuote(symbol, market, lastMark, now) {
+  const ticker = symbol && market.quote?.symbol === symbol ? market.quote : null
+  const fresh = Boolean(ticker && !market.error && now - ticker.receivedAt < 30000)
+  const recorded = symbol && lastMark?.symbol === symbol && number(lastMark.mark_price) > 0
+    ? { symbol, price: number(lastMark.mark_price), receivedAt: Date.parse(runTime(lastMark)) }
     : null
+  const quote = !ticker || (!fresh && recorded?.receivedAt > ticker.receivedAt) ? recorded : ticker
+  return { quote, fresh }
+}
+
+export function portfolio(session, latest, quote) {
+  const baseline = number(session?.initial_cash_usdt)
+  const cash = latest ? number(latest.cash_after) : baseline
+  const asset = latest ? number(latest.asset_after) : session ? 0 : null
+  const price = latest?.symbol && latest.symbol === quote?.symbol ? number(quote.price) : null
+  const assetValue = asset === 0 ? 0 : asset !== null && price > 0 ? asset * price : null
+  const equity = cash !== null && assetValue !== null ? cash + assetValue : null
   const pnl = equity !== null && baseline !== null ? equity - baseline : null
-  return { cash, btc, price, btcValue, equity, pnl,
+  return { cash, asset, assetValue, equity, pnl,
     returnPercent: pnl !== null && baseline > 0 ? pnl / baseline * 100 : null,
-    allocation: equity > 0 ? btcValue / equity * 100 : equity === 0 ? 0 : null,
-    baseline, estimatedBaseline: initialBtc > 0,
+    allocation: equity > 0 ? assetValue / equity * 100 : equity === 0 ? 0 : null,
   }
 }
 
 export function equityPoints(runs) {
   return [...runs].reverse().flatMap(run => {
-    const cash = number(run.cash_after), btc = number(run.btc_after), price = number(run.mark_price)
+    const cash = number(run.cash_after), asset = number(run.asset_after), price = number(run.mark_price)
     const time = Date.parse(runTime(run))
-    if (cash === null || btc === null || (btc !== 0 && price === null) || !Number.isFinite(time)) return []
-    return [{ time, value: cash + btc * (price ?? 0), action: run.action }]
+    if (cash === null || asset === null || (asset !== 0 && price === null) || !Number.isFinite(time)) return []
+    return [{ time, value: cash + asset * (price ?? 0), symbol: run.symbol, rotated: Boolean(run.rotation) }]
   }).sort((a, b) => a.time - b.time)
 }

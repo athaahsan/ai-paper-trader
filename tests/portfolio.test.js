@@ -1,0 +1,71 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  baseAsset, costTotals, decimalText, equityPoints, marketQuote, modelInputs,
+  portfolio, tradeCount, unitPrice,
+} from '../src/lib/portfolio.js'
+
+const session = { initial_cash_usdt: '1000' }
+const now = Date.parse('2026-12-29T10:00:00Z')
+const run = {
+  symbol: 'PEPEUSDT', cash_after: '900', asset_after: '9990000000',
+  mark_price: '0.00000001', recorded_at: new Date(now - 5000).toISOString(),
+}
+
+test('before the first run the portfolio contains only starting cash', () => {
+  const initial = portfolio(session, null, null)
+  assert.equal(initial.equity, 1000)
+  assert.equal(initial.allocation, 0)
+  assert.equal(initial.returnPercent, 0)
+  assert.equal(portfolio(null, null, null).equity, null)
+})
+
+test('discard previous pair prices even when a switch has no quote', () => {
+  const old = { symbol: 'SOLUSDT', price: 110, mark_price: 109, receivedAt: now }
+  assert.equal(marketQuote(run.symbol, { quote: old }, old, now).quote, null)
+  assert.equal(portfolio(session, run, old).equity, null)
+  const { quote, fresh } = marketQuote(run.symbol, { quote: old }, run, now)
+  assert.equal(fresh, false)
+  assert.equal(portfolio(session, run, quote).equity, 999.9)
+})
+
+test('prefer a recent ticker, then a newer recorded mark on feed failure', () => {
+  const ticker = { symbol: run.symbol, price: 0.00000002, receivedAt: now }
+  const live = marketQuote(run.symbol, { quote: ticker }, run, now)
+  assert.equal(live.fresh, true)
+  assert.equal(portfolio(session, run, live.quote).equity, 1099.8)
+  const stale = marketQuote(run.symbol, { quote: { ...ticker, receivedAt: now - 60000 }, error: 'offline' }, run, now)
+  assert.equal(stale.fresh, false)
+  assert.equal(stale.quote.price, 1e-8)
+})
+
+test('a forced exit and a buy are two trades but their saved fee is already combined', () => {
+  const rotation = { quantity: '1.45', fee_usdt: '0.1', from_symbol: 'SOLUSDT' }
+  const buy = { ...run, rotation, action: 'BUY', fee_equivalent_usdt: '0.2' }
+  const error = { ...run, rotation, action: 'ERROR', asset_after: '0', mark_price: null }
+  assert.equal(tradeCount([buy]), 2)
+  assert.equal(costTotals([buy]).tradingFees, 0.2)
+  assert.equal(tradeCount([error]), 1)
+  assert.equal(portfolio(session, error, null).equity, 900)
+  assert.equal(tradeCount([{ ...error, rotation: { quantity: '0' } }]), 0)
+})
+
+test('historical points use the mark recorded for each pair', () => {
+  const old = { ...run, symbol: 'SOLUSDT', asset_after: 1, mark_price: 110,
+    recorded_at: new Date(now - 900000).toISOString() }
+  const points = equityPoints([{ ...run, mark_price: null }, run, old])
+  assert.deepEqual(points.map(p => p.value), [1010, 999.9])
+})
+
+test('ranking and timing metadata stay outside model inputs', () => {
+  const indicators = { top_gainers_24h: [], snapshot_at: 'time', last_candle_is_closed: false, candle_open_at: 'time' }
+  assert.deepEqual(modelInputs({ indicators }), {})
+  assert.deepEqual(modelInputs({ indicators: { ...indicators, ema_20: 1e-8 } }), { ema_20: 1e-8 })
+})
+
+test('preserve small prices, signed indicators and numeric asset prefixes', () => {
+  assert.equal(unitPrice('0.00000001'), '$0.00000001')
+  assert.equal(unitPrice(null), '—')
+  assert.equal(decimalText(-7.68605844e-11), '-0.0000000000768605844')
+  assert.equal(baseAsset('1000SATSUSDT'), '1000SATS')
+})

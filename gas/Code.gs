@@ -1,0 +1,799 @@
+// Paste into a standalone Google Apps Script project using the V8 runtime.
+// Script Properties: SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY.
+// Also set COINGECKO_DEMO_API_KEY. Manage the timer in the Apps Script Triggers panel.
+const CONFIG = {
+  TIMEFRAME: '5m',
+  CAP_CACHE_MS: 60 * 60 * 1000,
+  MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
+  BINANCE_URL: 'https://data-api.binance.vision',
+  CANDLE_COUNT: 1000, // Binance's single-request maximum; helps long EMAs converge.
+};
+
+// Constructor syntax also works with the Apps Script editor's parser.
+const SCALE = BigInt('1' + '0'.repeat(24));
+const ZERO = BigInt('0');
+
+function runPaperTrader() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  let session = null;
+  let candleCloseAt = null;
+  let indicators = {};
+  let balances = null;
+  let answer = null;
+  let symbol = null;
+  let rotation = null;
+  try {
+    const props = readSecrets();
+    session = currentSession(props);
+    if (!session) throw new Error('No paper-trading session exists');
+    if (session.timeframe !== CONFIG.TIMEFRAME) {
+      throw new Error('GAS timeframe differs from the current Supabase session');
+    }
+    const latest = latestRun(props, session.id);
+    balances = latest
+      ? { cash: decimal(latest.cash_after), asset: decimal(latest.asset_after) }
+      : { cash: decimal(session.initial_cash_usdt), asset: ZERO };
+    if (latest && (!latest.symbol || !latest.symbol.endsWith('USDT'))) {
+      throw new Error('Invalid active pair in latest run');
+    }
+    // A HOLD or a zero balance does not reset the active pair.
+    const leaders = topGainers(props.coinGeckoKey);
+    // Still check the ranking every trigger. Avoid downloading 1,000 bars
+    // again while the previously recorded candle is still forming.
+    if (latest && Date.parse(latest.candle_close_at) > Date.now()) {
+      console.log('Already recorded this candle. Next interval starts ' + latest.candle_close_at);
+      return;
+    }
+    symbol = latest && leaders.some(t => t.symbol === latest.symbol)
+      ? latest.symbol : leaders[0].symbol;
+
+    let snapshot;
+    try {
+      snapshot = candleSnapshot(symbol);
+      const last = snapshot.bars[snapshot.bars.length - 1];
+      // This identifies the candle's scheduled end, even before it has closed.
+      candleCloseAt = new Date(last.closeTime + 1).toISOString();
+      indicators = {
+        top_gainers_24h: leaders,
+        snapshot_at: new Date(snapshot.observedAt).toISOString(),
+        candle_open_at: new Date(last.openTime).toISOString(),
+        last_candle_is_closed: last.closeTime + 1 <= snapshot.observedAt,
+      };
+    } catch (error) {
+      // A failed candle fetch has no trustworthy candle identity to record.
+      throw new Error('Could not load the latest Binance candle: ' + error.message);
+    }
+    if (latest && Date.parse(latest.candle_close_at) >= Date.parse(candleCloseAt)) return;
+
+    // Keep the exit and the new pair's decision in one atomic run. The ordinary
+    // before/after columns refer to the new pair, starting AFTER the exit.
+    if (latest && symbol !== latest.symbol) {
+      try {
+        rotation = rotateOut(latest.symbol, balances, session.fee_rate);
+        balances = { cash: decimal(rotation.cash_after), asset: ZERO };
+      } catch (error) {
+        // Never relabel the old position if its exit could not be priced.
+        symbol = latest.symbol;
+        throw stageError('market_data_failed', error);
+      }
+    }
+
+    let modelIndicators;
+    try {
+      if (snapshot.bars.length < 300) throw new Error('Fewer than 300 candles for ' + symbol);
+      modelIndicators = technicalPayload(snapshot.bars, symbol);
+      // Save dashboard timing metadata without adding it to the model's input.
+      Object.assign(indicators, modelIndicators);
+    } catch (error) {
+      throw stageError('indicator_failed', error);
+    }
+    try {
+      answer = askDecisionModel(props, modelIndicators);
+    } catch (error) {
+      throw error.code === 'invalid_model_response'
+        ? error : stageError('model_failed', error);
+    }
+
+    let market;
+    try {
+      market = freshMarket(symbol); // After inference; use new ask/bid for paper fill.
+    } catch (error) {
+      throw stageError('market_data_failed', error);
+    }
+    const active = currentSession(props);
+    if (!active || active.id !== session.id) return; // Reset during inference.
+
+    const result = buildRun(session, candleCloseAt, indicators, balances, answer, market);
+    result.rotation = rotation;
+    insertRun(props, result);
+    console.log(`${candleCloseAt} ${symbol} ${result.action}` +
+      (result.skip_reason ? ` (${result.skip_reason})` : ''));
+  } catch (error) {
+    if (session && candleCloseAt && balances && error.code &&
+        ['indicator_failed', 'model_failed', 'invalid_model_response', 'market_data_failed'].includes(error.code)) {
+      const props = readSecrets();
+      const active = currentSession(props);
+      if (active && active.id === session.id) {
+        insertRun(props, {
+          session_id: session.id,
+          symbol: symbol,
+          rotation: rotation,
+          candle_close_at: candleCloseAt,
+          model_id: answer ? answer.model : error.modelId || CONFIG.MODEL,
+          openrouter_cost_usd: answer ? answer.cost :
+            (error.openrouterCostUsd === undefined ? null : error.openrouterCostUsd),
+          indicators: indicators,
+          action: 'ERROR',
+          error_code: error.code,
+          cash_before: formatDecimal(balances.cash),
+          asset_before: formatDecimal(balances.asset),
+          cash_after: formatDecimal(balances.cash),
+          asset_after: formatDecimal(balances.asset),
+        });
+      }
+    }
+    console.error(`Paper trader stopped: ${error.message}`);
+    throw error;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readSecrets() {
+  const properties = PropertiesService.getScriptProperties();
+  const result = {
+    supabaseUrl: properties.getProperty('SUPABASE_URL'),
+    supabaseKey: properties.getProperty('SUPABASE_SECRET_KEY'),
+    openRouterKey: properties.getProperty('OPENROUTER_API_KEY'),
+    coinGeckoKey: (properties.getProperty('COINGECKO_DEMO_API_KEY') || '').trim(),
+  };
+  if (!result.coinGeckoKey) throw new Error('Set COINGECKO_DEMO_API_KEY in Script Properties');
+  if (!result.supabaseUrl || !result.supabaseKey || !result.openRouterKey) {
+    throw new Error('Set SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY in Script Properties');
+  }
+  if (!/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/.test(result.supabaseUrl)) {
+    throw new Error('SUPABASE_URL must be your HTTPS Supabase project URL');
+  }
+  result.supabaseUrl = result.supabaseUrl.replace(/\/$/, '');
+  return result;
+}
+
+function requestJson(url, options) {
+  const response = UrlFetchApp.fetch(url, Object.assign({ muteHttpExceptions: true }, options || {}));
+  const status = response.getResponseCode();
+  if (status === 429) {
+    const error = new Error('HTTP 429: rate limit reached');
+    const headers = response.getHeaders();
+    const retry = headers['Retry-After'] || headers['retry-after'];
+    error.retryAt = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+    throw error;
+  }
+  const raw = response.getContentText();
+  let data;
+  try { data = raw ? JSON.parse(raw) : null; }
+  catch (_) { throw new Error(`Invalid JSON from remote API (HTTP ${status})`); }
+  if (status < 200 || status >= 300) {
+    const message = data && (data.message || data.error || data.code);
+    throw new Error(`Remote API HTTP ${status}: ${String(message || 'request failed').slice(0, 160)}`);
+  }
+  return data;
+}
+
+function supabaseRequest(props, table, query, method, body) {
+  const headers = { apikey: props.supabaseKey };
+  if (body) headers.Prefer = 'return=representation';
+  const options = {
+    method: method || 'get',
+    headers: headers,
+    contentType: 'application/json',
+  };
+  if (body) options.payload = JSON.stringify(body);
+  return requestJson(`${props.supabaseUrl}/rest/v1/${table}${query || ''}`, options);
+}
+
+function currentSession(props) {
+  const select = 'id,timeframe,initial_cash_usdt::text,' +
+    'probability_threshold::text,min_trade_fraction::text,max_trade_fraction::text,' +
+    'minimum_trade_usdt::text,fee_rate::text';
+  const rows = supabaseRequest(props, 'ai_paper_trader_sessions',
+    `?select=${encodeURIComponent(select)}&order=started_at.desc,id.desc&limit=1`);
+  return rows[0] || null;
+}
+
+function latestRun(props, sessionId) {
+  const rows = supabaseRequest(props, 'ai_paper_trader_runs',
+    `?select=candle_close_at,symbol,cash_after::text,asset_after::text&session_id=eq.${sessionId}` +
+    '&order=candle_close_at.desc&limit=1');
+  return rows[0] || null;
+}
+
+function insertRun(props, row) {
+  try {
+    return supabaseRequest(props, 'ai_paper_trader_runs', '', 'post', row);
+  } catch (error) {
+    // An insert can succeed even when GAS loses the HTTP response. Read back
+    // this candle before considering a retry; never submit a second trade.
+    const rows = supabaseRequest(props, 'ai_paper_trader_runs',
+      `?select=id,action&session_id=eq.${row.session_id}` +
+      `&candle_close_at=eq.${encodeURIComponent(row.candle_close_at)}&limit=1`);
+    if (rows.length) return rows;
+    throw error;
+  }
+}
+
+function topMarketCaps(coinGeckoKey) {
+  const properties = PropertiesService.getScriptProperties();
+  const cacheKey = 'COINGECKO_TOP100_V1';
+  const cooldownKey = 'COINGECKO_RETRY_AT';
+  const now = Date.now();
+  const saved = properties.getProperty(cacheKey);
+  if (saved) {
+    try {
+      const { fetchedAt, coins } = JSON.parse(saved);
+      if (Number.isFinite(fetchedAt) && fetchedAt <= now && now - fetchedAt < CONFIG.CAP_CACHE_MS) {
+        return validateMarketCaps(coins);
+      }
+    } catch (_) {
+      console.warn('Invalid stored CoinGecko list. Fetching a new one.');
+    }
+  }
+  const retryAt = Number(properties.getProperty(cooldownKey));
+  if (retryAt > now) {
+    throw new Error('CoinGecko rate limit. Retry after ' + new Date(retryAt).toISOString());
+  }
+  const url = 'https://api.coingecko.com/api/v3/coins/markets' +
+    '?vs_currency=usd&order=market_cap_desc&per_page=100&page=1';
+  const headers = { 'x-cg-demo-api-key': coinGeckoKey };
+  let coins;
+  try {
+    coins = requestJson(url, { headers });
+  } catch (error) {
+    // Do not spend trigger runtime sleeping or repeatedly retrying a 429.
+    if (error.retryAt !== undefined) {
+      const until = Number.isFinite(error.retryAt) && error.retryAt > now
+        ? error.retryAt : Date.now() + 60000;
+      properties.setProperty(cooldownKey, String(until));
+      throw new Error('CoinGecko HTTP 429. Retry after ' + new Date(until).toISOString());
+    }
+    throw new Error('CoinGecko top 100 unavailable: ' + error.message);
+  }
+  const ranks = validateMarketCaps(coins);
+  // Keep only the two public fields we need, well below the property size limit.
+  const compact = coins.map(({ symbol, market_cap_rank }) => ({ symbol, market_cap_rank }));
+  properties.setProperty(cacheKey, JSON.stringify({ fetchedAt: Date.now(), coins: compact }));
+  if (retryAt) properties.deleteProperty(cooldownKey);
+  return ranks;
+}
+
+function validateMarketCaps(coins) {
+  // A partial list could cause a false exit. Never widen to all Binance pairs.
+  if (!Array.isArray(coins) || coins.length !== 100) throw new Error('Incomplete CoinGecko top 100');
+  const ranks = new Set();
+  const byAsset = new Map();
+  for (const coin of coins) {
+    const rank = coin.market_cap_rank;
+    if (!Number.isInteger(rank) || rank < 1 || rank > 100 || ranks.has(rank) ||
+        typeof coin.symbol !== 'string' || !coin.symbol.trim()) {
+      throw new Error('Invalid CoinGecko top 100');
+    }
+    ranks.add(rank);
+    const asset = coin.symbol.trim().toUpperCase();
+    if (byAsset.has(asset)) throw new Error('Ambiguous CoinGecko ticker: ' + asset);
+    byAsset.set(asset, rank);
+  }
+  return byAsset;
+}
+
+function topGainers(coinGeckoKey) {
+  const ranks = topMarketCaps(coinGeckoKey);
+  const base = CONFIG.BINANCE_URL + '/api/v3';
+  const exchange = requestJson(base + '/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
+  const tickers = requestJson(base + '/ticker/24hr');
+  if (!exchange || !Array.isArray(exchange.symbols) || !Array.isArray(tickers)) {
+    throw new Error('Binance ranking data unavailable');
+  }
+  const pairs = exchange.symbols.filter(s =>
+    s.status === 'TRADING' && s.isSpotTradingAllowed && s.quoteAsset === 'USDT' &&
+    ranks.has(s.baseAsset));
+  const changes = new Map(tickers.map(t => [t.symbol, t.priceChangePercent]));
+  // An incomplete ranking must not trigger a sale.
+  if (pairs.length < 3) throw new Error('Incomplete Binance spot market list');
+  const ranked = pairs.map(pair => {
+    const raw = changes.get(pair.symbol);
+    if (typeof raw !== 'string' || !raw.trim() || !Number.isFinite(Number(raw))) {
+      throw new Error('Missing 24h change for ' + pair.symbol);
+    }
+    return { symbol: pair.symbol, change_percent: Number(raw), market_cap_rank: ranks.get(pair.baseAsset) };
+  });
+  ranked.sort((a, b) => b.change_percent - a.change_percent ||
+    (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
+  return ranked.slice(0, 3);
+}
+
+function rotateOut(symbol, balances, feeRate) {
+  const exit = {
+    from_symbol: symbol,
+    cash_before: formatDecimal(balances.cash),
+    quantity: formatDecimal(balances.asset),
+    cash_after: formatDecimal(balances.cash),
+  };
+  if (balances.asset === ZERO) return exit;
+  // Paper-only full liquidation includes fractional dust left by buy fees.
+  // Only this mandatory exit bypasses normal sizing and order filters.
+  const market = freshMarket(symbol);
+  const proceeds = market.bid * balances.asset / SCALE;
+  if (proceeds <= ZERO) throw new Error('Invalid liquidation value for ' + symbol);
+  const fee = proceeds * decimal(feeRate) / SCALE;
+  return Object.assign(exit, {
+    fill_price: formatDecimal(market.bid),
+    quote_observed_at: market.observedAt,
+    notional_usdt: formatDecimal(proceeds),
+    fee_rate: feeRate,
+    fee_usdt: formatDecimal(fee),
+    cash_after: formatDecimal(balances.cash + proceeds - fee),
+  });
+}
+
+function candleIntervalMs(timeframe) {
+  const intervals = { '5m': 300000, '15m': 900000 };
+  if (!intervals[timeframe]) throw new Error('Unsupported timeframe: ' + timeframe);
+  return intervals[timeframe];
+}
+
+function candleSnapshot(symbol) {
+  const interval = candleIntervalMs(CONFIG.TIMEFRAME);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const url = `${CONFIG.BINANCE_URL}/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
+      `&interval=${CONFIG.TIMEFRAME}&limit=${CONFIG.CANDLE_COUNT}`;
+    const raw = requestJson(url);
+    const observedAt = Date.now();
+    if (!Array.isArray(raw)) throw new Error('Binance klines were not an array');
+    const expectedOpen = Math.floor(observedAt / interval) * interval;
+    // Binance's final kline is the current candle; include its OHLC snapshot.
+    const bars = raw.map(k => ({
+      openTime: Number(k[0]), closeTime: Number(k[6]),
+      high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
+    }));
+    // A recent listing can identify the candle for a forced exit, even if
+    // it lacks the 300 bars required for indicators and a model decision.
+    if ((bars.length >= 300 || (attempt === 2 && bars.length > 0)) &&
+        bars[bars.length - 1].openTime === expectedOpen &&
+        bars.every(k => Number.isFinite(k.close) && Number.isFinite(k.high) &&
+          Number.isFinite(k.low) && Number.isFinite(k.openTime) &&
+          k.low > 0 && k.high >= k.low && k.close >= k.low && k.close <= k.high &&
+          k.closeTime === k.openTime + interval - 1) &&
+        bars.every((k, i) => i === 0 || k.openTime === bars[i - 1].openTime + interval)) {
+      return { bars: bars, observedAt: observedAt };
+    }
+    if (attempt < 2) Utilities.sleep(1500);
+  }
+  throw new Error(`Latest ${CONFIG.TIMEFRAME} candle snapshot is unavailable`);
+}
+
+function r4(value) {
+  if (!Number.isFinite(value)) throw new Error('Indicator is not finite');
+  return Math.round(value * 10000) / 10000;
+}
+
+function calculateEMA(closes, span) {
+  const alpha = 2 / (span + 1);
+  const ema = [];
+  closes.forEach((price, i) => {
+    if (i === 0) {
+      ema.push(price);
+    } else {
+      ema.push(alpha * price + (1 - alpha) * ema[i - 1]);
+    }
+  });
+  return ema;
+}
+
+// TradingView's ta.rma starts with the SMA of the first `period` non-null values.
+function calculateRMA(values, period) {
+  const result = new Array(values.length).fill(null);
+  const alpha = 1 / period;
+  let count = 0, sum = 0, average = null;
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (value === null) continue;
+    if (average === null) {
+      sum += value;
+      count++;
+      if (count === period) average = sum / period;
+    } else {
+      average = alpha * value + (1 - alpha) * average;
+    }
+    result[i] = average;
+  }
+  return result;
+}
+
+function calculateRSI(closes, period) {
+  const rsi = new Array(closes.length).fill(null);
+  const gains = new Array(closes.length).fill(null);
+  const losses = new Array(closes.length).fill(null);
+  for (let i = 1; i < closes.length; i++) {
+    const change = closes[i] - closes[i - 1];
+    gains[i] = Math.max(change, 0);
+    losses[i] = -Math.min(change, 0);
+  }
+  const up = calculateRMA(gains, period);
+  const down = calculateRMA(losses, period);
+  for (let i = period; i < closes.length; i++) {
+    rsi[i] = down[i] === 0 ? 100 : up[i] === 0 ? 0 :
+      100 - 100 / (1 + up[i] / down[i]);
+  }
+  return rsi;
+}
+
+function calculateMACD(closes, fast, slow, signal) {
+  const emaFast = calculateEMA(closes, fast);
+  const emaSlow = calculateEMA(closes, slow);
+  const macdLine = emaFast.map((v, i) => v - emaSlow[i]);
+  const signalLine = calculateEMAFromArray(macdLine, signal);
+  const histogram = macdLine.map((v, i) => v - signalLine[i]);
+  return { macdLine, signalLine, histogram };
+}
+
+// EMA starting from first value (for signal line over MACD)
+function calculateEMAFromArray(arr, span) {
+  const alpha = 2 / (span + 1);
+  const ema = [];
+  arr.forEach((v, i) => {
+    if (i === 0) ema.push(v);
+    else ema.push(alpha * v + (1 - alpha) * ema[i - 1]);
+  });
+  return ema;
+}
+
+function calculateBollingerBands(closes, period = 20, multiplier = 2) {
+  if (closes.length < period) {
+    return null;
+  }
+
+  const window = closes.slice(-period);
+
+  const middle =
+    window.reduce((sum, value) => sum + value, 0) / period;
+
+  const variance =
+    window.reduce(
+      (sum, value) => sum + Math.pow(value - middle, 2),
+      0
+    ) / period;
+
+  const standardDeviation = Math.sqrt(variance);
+
+  const upper = middle + multiplier * standardDeviation;
+  const lower = middle - multiplier * standardDeviation;
+
+  const currentPrice = closes[closes.length - 1];
+
+  const percentB =
+    upper === lower
+      ? 0.5
+      : (currentPrice - lower) / (upper - lower);
+
+  const bandwidthPercent =
+    middle === 0
+      ? 0
+      : ((upper - lower) / middle) * 100;
+
+  return {
+    middle,
+    upper,
+    lower,
+    percentB,
+    bandwidthPercent
+  };
+}
+
+function calculateADX(highs, lows, closes, period) {
+  const n = closes.length;
+  const plusDM = new Array(n).fill(null);
+  const minusDM = new Array(n).fill(null);
+  const tr = new Array(n).fill(null);
+
+  for (let i = 1; i < n; i++) {
+    const upMove = highs[i] - highs[i - 1];
+    const downMove = lows[i - 1] - lows[i];
+    plusDM[i] = (upMove > downMove && upMove > 0) ? upMove : 0;
+    minusDM[i] = (downMove > upMove && downMove > 0) ? downMove : 0;
+
+    const tr1 = highs[i] - lows[i];
+    const tr2 = Math.abs(highs[i] - closes[i - 1]);
+    const tr3 = Math.abs(lows[i] - closes[i - 1]);
+    tr[i] = Math.max(tr1, tr2, tr3);
+  }
+
+  const atr = calculateRMA(tr, period);
+  const smoothedPlus = calculateRMA(plusDM, period);
+  const smoothedMinus = calculateRMA(minusDM, period);
+  const plusDI = new Array(n).fill(null);
+  const minusDI = new Array(n).fill(null);
+  const dx = new Array(n).fill(null);
+  let lastPlus = null, lastMinus = null;
+  for (let i = period; i < n; i++) {
+    // TradingView's DMI uses fixnan for DI and 1 when their sum is zero.
+    const nextPlus = 100 * smoothedPlus[i] / atr[i];
+    const nextMinus = 100 * smoothedMinus[i] / atr[i];
+    if (Number.isFinite(nextPlus)) lastPlus = nextPlus;
+    if (Number.isFinite(nextMinus)) lastMinus = nextMinus;
+    plusDI[i] = lastPlus;
+    minusDI[i] = lastMinus;
+    if (lastPlus === null || lastMinus === null) continue;
+    const sum = lastPlus + lastMinus;
+    dx[i] = Math.abs(lastPlus - lastMinus) / (sum === 0 ? 1 : sum);
+  }
+  const adxArr = calculateRMA(dx, period).map(value =>
+    value === null ? null : 100 * value);
+  return { adx: adxArr, plusDI, minusDI };
+}
+
+// Preserve at least four decimal places of precision and retain small price
+// movements on low-priced pairs. Dimensionless indicators still use r4.
+function priceValue(value) {
+  if (!Number.isFinite(value)) throw new Error('Indicator is not finite');
+  return Math.abs(value) >= 10000 ? r4(value) : Number(value.toPrecision(9));
+}
+
+function technicalPayload(bars, symbol) {
+  const closes = bars.map(b => b.close);
+  const highs = bars.map(b => b.high);
+  const lows = bars.map(b => b.low);
+  const last = closes.length - 1;
+  const e20 = calculateEMA(closes, 20)[last];
+  const e50 = calculateEMA(closes, 50)[last];
+  const e100 = calculateEMA(closes, 100)[last];
+  const rsi14 = calculateRSI(closes, 14);
+  const { histogram } = calculateMACD(closes, 12, 26, 9);
+  const bands = calculateBollingerBands(closes, 20, 2);
+  const { adx, plusDI, minusDI } = calculateADX(highs, lows, closes, 14);
+  return {
+    source: 'binance', instrument: symbol, timeframe: CONFIG.TIMEFRAME,
+    price_last_14: closes.slice(-14).map(priceValue),
+    ema_20: priceValue(e20), ema_50: priceValue(e50), ema_100: priceValue(e100),
+    price_vs_ema20_percent: r4((closes[last] - e20) / e20 * 100),
+    price_vs_ema50_percent: r4((closes[last] - e50) / e50 * 100),
+    price_vs_ema100_percent: r4((closes[last] - e100) / e100 * 100),
+    rsi_14_last_7: rsi14.slice(-7).map(r4),
+    macd_histogram_12_26_9_last_7: histogram.slice(-7).map(priceValue),
+    bollinger_middle_20_2: priceValue(bands.middle),
+    bollinger_upper_20_2: priceValue(bands.upper),
+    bollinger_lower_20_2: priceValue(bands.lower),
+    bollinger_percent_b_20_2: r4(bands.percentB),
+    bollinger_bandwidth_percent_20_2: r4(bands.bandwidthPercent),
+    adx_14: r4(adx[last]), positive_di_14: r4(plusDI[last]),
+    negative_di_14: r4(minusDI[last]), di_delta_14: r4(plusDI[last] - minusDI[last]),
+  };
+}
+
+function askDecisionModel(props, indicators) {
+  const symbol = indicators.instrument;
+  const asset = symbol.slice(0, -4); // All selected pairs are quoted in USDT.
+  const state = {
+    data_structure: 'Fields ending _last_N are chronological lists: oldest first, newest last.',
+    context: `Indicators derived from ${CONFIG.TIMEFRAME} Binance ${symbol} spot candles. ` +
+      'Use only the provided values.',
+    field_descriptions: {
+      price_last_14: 'Closing prices of the last 14 candles, oldest to newest.',
+      ema_20: 'Latest EMA(20), a short-horizon trend baseline.',
+      ema_50: 'Latest EMA(50), a mid-horizon trend baseline.',
+      ema_100: 'Latest EMA(100), a longer-horizon trend baseline.',
+      price_vs_ema20_percent: 'Latest close versus EMA(20) in percent; positive means above the EMA.',
+      price_vs_ema50_percent: 'Latest close versus EMA(50) in percent; positive means above the EMA.',
+      price_vs_ema100_percent: 'Latest close versus EMA(100) in percent; positive means above the EMA.',
+      rsi_14_last_7: 'RSI(14) values from the last seven candles, showing momentum progression.',
+      macd_histogram_12_26_9_last_7: 'Last seven MACD histogram values, showing recent momentum change.',
+      bollinger_middle_20_2: 'Middle Bollinger Band, the SMA(20) of closing prices.',
+      bollinger_upper_20_2: 'Upper Bollinger Band: SMA(20) plus two standard deviations.',
+      bollinger_lower_20_2: 'Lower Bollinger Band: SMA(20) minus two standard deviations.',
+      bollinger_percent_b_20_2: 'Position within Bollinger Bands: 0 at lower, 0.5 at middle, 1 at upper; outside 0-1 means outside the bands.',
+      bollinger_bandwidth_percent_20_2: 'Bollinger Band width as a percent of the middle band, indicating volatility expansion or compression.',
+      adx_14: 'ADX(14), trend strength regardless of direction.',
+      positive_di_14: 'Positive directional index measuring bullish directional pressure.',
+      negative_di_14: 'Negative directional index measuring bearish directional pressure.',
+      di_delta_14: 'Positive directional index minus negative directional index.',
+    },
+    indicators: indicators,
+  };
+  const result = requestJson('https://openrouter.ai/api/v1/decisions', {
+    method: 'post',
+    headers: { Authorization: `Bearer ${props.openRouterKey}` },
+    contentType: 'application/json',
+    payload: JSON.stringify({
+      model: CONFIG.MODEL,
+      state: state,
+      questions: {
+        trade: {
+          type: 'choice',
+          instructions: `Based only on the supplied technical indicators for ${symbol} spot, should I buy or sell ${asset} now?`,
+          criteria: { BUY: `Buy ${asset} now.`, SELL: `Sell ${asset} now.` },
+        },
+      },
+    }),
+  });
+  // Store the reported charge, including zero. Missing usage stays unknown.
+  const reportedCost = result && result.usage && result.usage.cost;
+  const cost = typeof reportedCost === 'number' && Number.isFinite(reportedCost) &&
+    reportedCost >= 0 ? reportedCost : null;
+  const model = result && typeof result.model === 'string' && result.model.trim()
+    ? result.model : CONFIG.MODEL;
+  const answer = result && result.answers && result.answers.trade;
+  const probabilities = answer && answer.probabilities;
+  const buy = probabilities && probabilities.BUY;
+  const sell = probabilities && probabilities.SELL;
+  if (!answer || answer.type !== 'choice' || !['BUY', 'SELL'].includes(answer.choice) ||
+      typeof buy !== 'number' || typeof sell !== 'number' ||
+      !Number.isFinite(buy) || !Number.isFinite(sell) ||
+      buy < 0 || buy > 1 || sell < 0 || sell > 1 ||
+      Math.abs(buy + sell - 1) > 0.000001 ||
+      (buy !== sell && answer.choice !== (buy > sell ? 'BUY' : 'SELL'))) {
+    const error = stageError('invalid_model_response', new Error('Invalid BUY/SELL decision response'));
+    error.openrouterCostUsd = cost;
+    error.modelId = model;
+    throw error;
+  }
+  return {
+    choice: buy >= sell ? 'BUY' : 'SELL', buy: buy, sell: sell,
+    model: model,
+    cost: cost,
+  };
+}
+
+function freshMarket(instrument) {
+  const pair = encodeURIComponent(instrument);
+  const base = `${CONFIG.BINANCE_URL}/api/v3`;
+  const book = requestJson(`${base}/ticker/bookTicker?symbol=${pair}`);
+  const last = requestJson(`${base}/ticker/price?symbol=${pair}`);
+  const exchange = requestJson(`${base}/exchangeInfo?symbol=${pair}`);
+  const symbol = exchange.symbols && exchange.symbols[0];
+  if (!symbol || symbol.symbol !== instrument || symbol.status !== 'TRADING' ||
+      !symbol.isSpotTradingAllowed || symbol.quoteAsset !== 'USDT' ||
+      book.symbol !== instrument || last.symbol !== instrument) {
+    throw new Error('Invalid or unavailable spot market for ' + instrument);
+  }
+  const filters = symbol.filters || [];
+  const lot = filters.find(f => f.filterType === 'LOT_SIZE');
+  const marketLot = filters.find(f => f.filterType === 'MARKET_LOT_SIZE');
+  if (!lot || !marketLot) throw new Error('Missing Binance quantity filters');
+  const bid = decimal(book.bidPrice), ask = decimal(book.askPrice);
+  const mark = decimal(last.price);
+  if (bid <= ZERO || ask < bid || mark <= ZERO) throw new Error('Bad Binance price');
+
+  const steps = [lot.stepSize, marketLot.stepSize].map(decimal).filter(v => v > ZERO);
+  if (!steps.length) throw new Error('Missing Binance quantity step');
+  const step = steps.reduce((a, b) => lcm(a, b));
+  const minQty = maxBig(decimal(lot.minQty), decimal(marketLot.minQty));
+  const maxCandidates = [lot.maxQty, marketLot.maxQty].map(decimal).filter(v => v > ZERO);
+  const maxQty = maxCandidates.reduce((a, b) => minBig(a, b));
+  const notionals = filters.filter(f => ['NOTIONAL', 'MIN_NOTIONAL'].includes(f.filterType));
+  let minNotional = ZERO, maxNotional = null;
+  let filterPrice = mark;
+  for (const f of notionals) {
+    const applyMin = f.filterType === 'MIN_NOTIONAL' ? f.applyToMarket : f.applyMinToMarket;
+    const applyMax = f.filterType === 'NOTIONAL' && f.applyMaxToMarket;
+    if (!applyMin && !applyMax) continue;
+    const minutes = Number(f.avgPriceMins || 0);
+    if (minutes > 0) {
+      const avg = requestJson(`${base}/avgPrice?symbol=${pair}`);
+      if (Number(avg.mins) !== minutes) throw new Error('Binance average-price window differs from filter');
+      filterPrice = decimal(avg.price);
+    }
+    if (applyMin) minNotional = maxBig(minNotional, decimal(f.minNotional));
+    if (applyMax && decimal(f.maxNotional) > ZERO) {
+      const limit = decimal(f.maxNotional);
+      maxNotional = maxNotional === null ? limit : minBig(maxNotional, limit);
+    }
+  }
+  return {
+    baseAsset: symbol.baseAsset, bid, ask, mark, filterPrice, step, minQty, maxQty,
+    minNotional, maxNotional,
+    observedAt: new Date().toISOString(),
+  };
+}
+
+function buildRun(session, candleCloseAt, indicators, balances, answer, market) {
+  const cash = balances.cash, asset = balances.asset;
+  const winning = decimal(Math.max(answer.buy, answer.sell).toFixed(12));
+  const threshold = decimal(session.probability_threshold);
+  const row = {
+    session_id: session.id,
+    candle_close_at: candleCloseAt,
+    symbol: indicators.instrument,
+    model_id: answer.model || CONFIG.MODEL,
+    openrouter_cost_usd: answer.cost,
+    indicators: indicators,
+    buy_probability: answer.buy,
+    sell_probability: answer.sell,
+    selected_signal: answer.choice,
+    action: 'HOLD',
+    market: {
+      bid_price: formatDecimal(market.bid), ask_price: formatDecimal(market.ask),
+      mark_price: formatDecimal(market.mark),
+      filter_price: formatDecimal(market.filterPrice),
+      quantity_step: formatDecimal(market.step),
+      min_quantity: formatDecimal(market.minQty),
+      max_quantity: formatDecimal(market.maxQty),
+      min_notional: formatDecimal(market.minNotional),
+      max_notional: market.maxNotional === null ? null : formatDecimal(market.maxNotional),
+    },
+    mark_price: formatDecimal(market.mark),
+    quote_observed_at: market.observedAt,
+    cash_before: formatDecimal(cash), asset_before: formatDecimal(asset),
+    cash_after: formatDecimal(cash), asset_after: formatDecimal(asset),
+  };
+  if (winning < threshold) return row;
+  const minFraction = decimal(session.min_trade_fraction);
+  const maxFraction = decimal(session.max_trade_fraction);
+  const fraction = minFraction +
+    (winning - threshold) * (maxFraction - minFraction) / (SCALE - threshold);
+  row.trade_fraction = formatDecimal(fraction);
+  const buy = answer.choice === 'BUY';
+  const price = buy ? market.ask : market.bid;
+  const target = buy ? (cash * fraction / SCALE) * SCALE / price : asset * fraction / SCALE;
+  const quantity = target / market.step * market.step;
+  const notional = price * quantity / SCALE;
+  const filterNotional = market.filterPrice * quantity / SCALE;
+  let reason = null;
+  if (buy && cash === ZERO) reason = 'no_cash';
+  else if (!buy && asset === ZERO) reason = 'no_asset';
+  else if (quantity === ZERO || quantity < market.minQty) reason = 'below_minimum_quantity';
+  else if (notional < decimal(session.minimum_trade_usdt)) reason = 'below_minimum_trade';
+  else if (filterNotional < market.minNotional) reason = 'below_exchange_minimum_notional';
+  else if (quantity > market.maxQty) reason = 'above_exchange_maximum_quantity';
+  else if (market.maxNotional !== null && filterNotional > market.maxNotional) {
+    reason = 'above_exchange_maximum_notional';
+  }
+  if (reason) {
+    row.action = 'SKIP'; row.skip_reason = reason;
+    return row;
+  }
+  row.action = answer.choice;
+  row.fill_price = formatDecimal(price);
+  row.quantity_asset = formatDecimal(quantity);
+  row.notional_usdt = formatDecimal(notional);
+  row.fee_rate = session.fee_rate;
+  if (buy) {
+    const fee = quantity * decimal(session.fee_rate) / SCALE;
+    row.fee_asset = market.baseAsset; row.fee_amount = formatDecimal(fee);
+    row.cash_after = formatDecimal(cash - notional);
+    row.asset_after = formatDecimal(asset + quantity - fee);
+  } else {
+    const fee = notional * decimal(session.fee_rate) / SCALE;
+    row.fee_asset = 'USDT'; row.fee_amount = formatDecimal(fee);
+    row.cash_after = formatDecimal(cash + notional - fee);
+    row.asset_after = formatDecimal(asset - quantity);
+  }
+  return row;
+}
+
+function decimal(value) {
+  const text = String(value);
+  const match = /^(\d+)(?:\.(\d+))?$/.exec(text);
+  if (!match) throw new Error('Invalid decimal value');
+  const fraction = (match[2] || '').replace(/0+$/, '');
+  if (fraction.length > 24) throw new Error('Decimal precision exceeds 24 places');
+  return BigInt(match[1]) * SCALE + BigInt((fraction + '0'.repeat(24)).slice(0, 24));
+}
+
+function formatDecimal(value) {
+  if (value < ZERO) throw new Error('Negative balance or trade amount');
+  const whole = value / SCALE;
+  const fraction = String(value % SCALE).padStart(24, '0').replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : String(whole);
+}
+
+function gcd(a, b) {
+  while (b !== ZERO) { const t = a % b; a = b; b = t; }
+  return a;
+}
+function lcm(a, b) { return a / gcd(a, b) * b; }
+function minBig(a, b) { return a < b ? a : b; }
+function maxBig(a, b) { return a > b ? a : b; }
+function stageError(code, error) {
+  const result = new Error(error.message);
+  result.code = code;
+  return result;
+}

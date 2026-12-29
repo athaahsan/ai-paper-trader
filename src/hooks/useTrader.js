@@ -1,34 +1,38 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { supabase, SESSION_TABLE, RUN_TABLE, configurationError } from '../lib/supabase'
 import { costTotals } from '../lib/portfolio'
 
-const sessionFields = 'id,started_at,symbol,timeframe,initial_cash_usdt,initial_btc,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,fee_rate'
-const runFields = 'id,session_id,candle_close_at,recorded_at,model_id,indicators,buy_probability,sell_probability,selected_signal,action,market,mark_price,quote_observed_at,cash_before,btc_before,cash_after,btc_after,trade_fraction,skip_reason,error_code,fill_price,quantity_btc,notional_usdt,fee_rate,fee_asset,fee_amount,fee_equivalent_usdt,openrouter_cost_usd'
-const costFields = 'candle_close_at,fee_equivalent_usdt,openrouter_cost_usd'
-const initial = { session: null, latest: null, firstValuation: null, runs: [], costs: null, totalInRange: 0, syncedAt: null, loading: true, error: null }
+const sessionFields = 'id,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,fee_rate'
+const runFields = 'id,session_id,symbol,rotation,candle_close_at,recorded_at,model_id,indicators,buy_probability,sell_probability,selected_signal,action,market,mark_price,quote_observed_at,cash_before,asset_before,cash_after,asset_after,trade_fraction,skip_reason,error_code,fill_price,quantity_asset,notional_usdt,fee_rate,fee_asset,fee_amount,fee_equivalent_usdt,openrouter_cost_usd'
+const ledgerFields = 'id,candle_close_at,recorded_at,quote_observed_at,symbol,rotation,action,selected_signal,buy_probability,sell_probability,fill_price,quantity_asset,skip_reason,fee_equivalent_usdt,openrouter_cost_usd'
+const initial = { session: null, latest: null, lastMark: null, runs: [], costs: null, totalInRange: 0, syncedAt: null, loading: true, error: null }
 
 function checked(result) {
   if (result.error) throw new Error(result.error.message)
   return result.data
 }
 
-async function sessionCosts(sessionId, latest, signal) {
-  if (!latest) return costTotals([])
-  // Read the entire session, independently of the chart range and history cap.
+async function sessionLedger(sessionId, latest, signal, cache) {
+  if (!latest) return { costs: costTotals([]), events: [] }
+  // Costs and chart markers span the session, independent of the journal range.
+  // Reuse the same snapshot between inserts instead of polling the full history.
+  if (cache.current?.id === latest.id) return cache.current
   // Bound this snapshot to the latest run so a new insert cannot shift pages.
-  const result = await supabase.from(RUN_TABLE).select(costFields, { count: 'exact' })
+  const result = await supabase.from(RUN_TABLE).select(ledgerFields, { count: 'exact' })
     .eq('session_id', sessionId).lte('candle_close_at', latest.candle_close_at)
     .order('candle_close_at', { ascending: false }).limit(500).abortSignal(signal)
   const rows = checked(result)
   const total = result.count ?? rows.length
   while (rows.length < total) {
-    const page = checked(await supabase.from(RUN_TABLE).select(costFields)
+    const page = checked(await supabase.from(RUN_TABLE).select(ledgerFields)
       .eq('session_id', sessionId).lt('candle_close_at', rows[rows.length - 1].candle_close_at)
       .order('candle_close_at', { ascending: false }).limit(500).abortSignal(signal))
     if (!page.length) throw new Error('Session costs changed while loading. Refresh to retry.')
     rows.push(...page)
   }
-  return costTotals(rows)
+  const ledger = { id: latest.id, costs: costTotals(rows), events: rows }
+  if (!signal.aborted) cache.current = ledger
+  return ledger
 }
 
 export function useTrader(hours) {
@@ -36,6 +40,7 @@ export function useTrader(hours) {
   const [connection, setConnection] = useState('connecting')
   const [refreshing, setRefreshing] = useState(false)
   const [nonce, setNonce] = useState(0)
+  const ledger = useRef(null)
 
   useEffect(() => {
     if (!supabase) return
@@ -56,16 +61,24 @@ export function useTrader(hours) {
           return
         }
         const since = new Date(Date.now() - hours * 3600000).toISOString()
-        const [latestResult, firstResult, rangeResult] = await Promise.all([
+        const [latestResult, rangeResult] = await Promise.all([
           supabase.from(RUN_TABLE).select(runFields).eq('session_id', session.id).order('candle_close_at', { ascending: false }).limit(1).abortSignal(signal),
-          supabase.from(RUN_TABLE).select('mark_price,candle_close_at,quote_observed_at,recorded_at').eq('session_id', session.id).not('mark_price', 'is', null).order('candle_close_at', { ascending: true }).limit(1).abortSignal(signal),
           supabase.from(RUN_TABLE).select(runFields, { count: 'exact' }).eq('session_id', session.id).gte('recorded_at', since).order('candle_close_at', { ascending: false }).range(0, 499).abortSignal(signal),
         ])
         const latest = checked(latestResult)[0] || null
-        const firstValuation = checked(firstResult)[0] || null
+        // A failed run may lack a mark. A prior pair's price is never a fallback.
+        let lastMark = latest
+        if (latest?.symbol && latest.mark_price == null && Number(latest.asset_after) > 0) {
+          const marks = checked(await supabase.from(RUN_TABLE)
+            .select('symbol,mark_price,quote_observed_at,recorded_at')
+            .eq('session_id', session.id).eq('symbol', latest.symbol)
+            .lte('candle_close_at', latest.candle_close_at).not('mark_price', 'is', null)
+            .order('candle_close_at', { ascending: false }).limit(1).abortSignal(signal))
+          lastMark = marks[0] || null
+        }
         const runs = checked(rangeResult)
         const totalInRange = rangeResult.count ?? runs.length
-        const costs = await sessionCosts(session.id, latest, signal)
+        const { costs, events } = await sessionLedger(session.id, latest, signal, ledger)
         while (runs.length < Math.min(totalInRange, 5000)) {
           const page = checked(await supabase.from(RUN_TABLE).select(runFields)
             .eq('session_id', session.id).gte('recorded_at', since)
@@ -74,7 +87,7 @@ export function useTrader(hours) {
           if (!page.length) break
           runs.push(...page)
         }
-        if (alive) setData({ session, latest, firstValuation, runs, costs, totalInRange, syncedAt: Date.now(), loading: false, error: null, hours })
+        if (alive) setData({ session, latest, lastMark, runs, costs, events, totalInRange, syncedAt: Date.now(), loading: false, error: null, hours })
       } catch (error) {
         if (alive) setData(previous => ({ ...previous, loading: false, error: error.message || 'Unable to load trading data.' }))
       } finally {
@@ -88,7 +101,10 @@ export function useTrader(hours) {
     const interval = setInterval(onVisible, 30000)
     const channel = supabase.channel(`trader-dashboard-${hours}-${nonce}`)
       .on('postgres_changes', { event: '*', schema: 'public', table: SESSION_TABLE }, () => void refresh())
-      .on('postgres_changes', { event: '*', schema: 'public', table: RUN_TABLE }, () => void refresh())
+      .on('postgres_changes', { event: '*', schema: 'public', table: RUN_TABLE }, () => {
+        ledger.current = null
+        void refresh()
+      })
       .subscribe(status => {
         if (!alive) return
         setConnection(status === 'SUBSCRIBED' ? 'realtime' : status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED' ? 'polling' : 'connecting')
@@ -107,12 +123,16 @@ export function useTrader(hours) {
   }, [hours, nonce])
 
   return { ...data, loading: !configurationError && data.loading, connection, refreshing,
-    configured: !configurationError, configurationError, refresh: () => setNonce(value => value + 1) }
+    configured: !configurationError, configurationError, refresh: () => {
+      ledger.current = null
+      setNonce(value => value + 1)
+    } }
 }
 
-export function useMarket(symbol = 'BTCUSDT') {
+export function useMarket(symbol) {
   const [market, setMarket] = useState({ quote: null, error: null })
   useEffect(() => {
+    if (!symbol) return
     let alive = true, busy = false
     const controller = new AbortController()
     async function refresh() {
@@ -125,9 +145,9 @@ export function useMarket(symbol = 'BTCUSDT') {
         if (!response.ok) throw new Error('Market feed unavailable')
         const raw = await response.json()
         const price = Number(raw.lastPrice)
-        if (!(price > 0) || raw.symbol !== symbol) throw new Error('Invalid market quote')
-        if (alive) setMarket({ quote: { symbol, price, change: Number(raw.priceChangePercent), high: Number(raw.highPrice), low: Number(raw.lowPrice), receivedAt: Date.now() }, error: null })
-      } catch (error) { if (alive) setMarket(previous => ({ ...previous, error: error.message })) }
+        if (!Number.isFinite(price) || !(price > 0) || raw.symbol !== symbol) throw new Error('Invalid market quote')
+        if (alive) setMarket({ symbol, quote: { symbol, price, change: Number(raw.priceChangePercent), high: Number(raw.highPrice), low: Number(raw.lowPrice), receivedAt: Date.now() }, error: null })
+      } catch (error) { if (alive) setMarket(previous => ({ symbol, quote: previous.symbol === symbol ? previous.quote : null, error: error.message })) }
       finally { busy = false }
     }
     void refresh()
@@ -137,7 +157,7 @@ export function useMarket(symbol = 'BTCUSDT') {
     window.addEventListener('online', onVisible)
     return () => { alive = false; controller.abort(); clearInterval(interval); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('online', onVisible) }
   }, [symbol])
-  return market.quote?.symbol === symbol ? market : { quote: null, error: market.error }
+  return market.symbol === symbol ? market : { quote: null, error: null }
 }
 
 export function useClock() {

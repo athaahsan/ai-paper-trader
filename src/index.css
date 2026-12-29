@@ -21,13 +21,13 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 360px; }
-button, input, select { font: inherit; }
-button, a, select, summary { -webkit-tap-highlight-color: transparent; }
+button, input { font: inherit; }
+button, a, summary { -webkit-tap-highlight-color: transparent; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .45; }
-button, input, select { color: inherit; }
+button, input { color: inherit; }
 a { color: inherit; text-decoration: none; }
-button:focus-visible, a:focus-visible, select:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--orange); outline-offset: 4px; }
+button:focus-visible, a:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--orange); outline-offset: 4px; }
 button { border: 0; background: none; }
 h1, h2, h3, p { margin: 0; }
 svg { flex-shrink: 0; }
@@ -35,6 +35,9 @@ svg { flex-shrink: 0; }
 ::-webkit-scrollbar { width: 7px; height: 6px; }
 ::-webkit-scrollbar-thumb { background: #3a3c40; border-radius: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: #3a3c40 transparent; }
+}
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .skip-link { position: fixed; z-index: 100; top: 10px; left: 10px; padding: 12px 20px; background: var(--orange); color: #151515; transform: translateY(-150%); }
 .skip-link:focus { transform: translateY(0); }

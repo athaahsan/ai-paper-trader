@@ -1,0 +1,45 @@
+import { hasExit, number, runTime } from './portfolio.js'
+
+export const intervals = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }
+
+export function parseCandles(data) {
+  if (!Array.isArray(data) || !data.length) throw new Error('No candles returned by Binance')
+  return data.map(([ms, o, h, l, c, v], index) => {
+    const time = Number(ms) / 1000
+    const [open, high, low, close, volume] = [o, h, l, c, v].map(Number)
+    if (!Number.isSafeInteger(time) || (index && ms <= Number(data[index - 1][0])) ||
+        ![open, high, low, close, volume].every(Number.isFinite) ||
+        low <= 0 || volume < 0 || low > Math.min(open, close) || high < Math.max(open, close)) {
+      throw new Error('Invalid Binance candle data')
+    }
+    return { time, open, high, low, close, volume }
+  })
+}
+
+export function mergeCandles(previous, batch) {
+  // Binance includes the open candle on every refresh. Replace it, never append a duplicate.
+  const overlap = previous.findIndex(bar => bar.time >= batch[0].time)
+  return [...(overlap < 0 ? previous : previous.slice(0, overlap)), ...batch].slice(-1000)
+}
+
+export function pairEvents(rows, symbol, interval, options) {
+  const step = intervals[interval] * 1000
+  const events = []
+  function add(event) {
+    const ms = Date.parse(event.at)
+    if (Number.isFinite(ms)) events.push({ ...event, time: Math.floor(ms / step) * step / 1000 })
+  }
+  for (const row of rows) {
+    // A rotation row belongs to the new pair. Only its exit belongs to the old pair.
+    if (row.rotation?.from_symbol === symbol && hasExit(row)) {
+      add({ action: 'EXIT', at: row.rotation.quote_observed_at || runTime(row),
+        price: row.rotation.fill_price, quantity: row.rotation.quantity, next: row.symbol })
+    }
+    if (row.symbol !== symbol || !['BUY', 'SELL', 'HOLD', 'SKIP'].includes(row.action)) continue
+    if (row.action === 'HOLD' && !options.hold || row.action === 'SKIP' && !options.skip) continue
+    const probability = number(row.selected_signal === 'BUY' ? row.buy_probability : row.sell_probability)
+    add({ action: row.action, at: runTime(row), price: row.fill_price, quantity: row.quantity_asset,
+      signal: row.selected_signal, confidence: probability === null ? null : probability * 100, reason: row.skip_reason })
+  }
+  return events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+}

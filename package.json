@@ -10,7 +10,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@radix-ui/react-select": "2.5.3",
+    "@radix-ui/react-tooltip": "1.5.3",
     "@supabase/supabase-js": "^2.117.2",
+    "lightweight-charts": "5.4.0",
     "lucide-react": "^1.49.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"

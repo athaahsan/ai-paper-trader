@@ -1,0 +1,177 @@
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { CandlestickChart, LocateFixed, Pin, Radio, RotateCcw } from 'lucide-react'
+import { Dropdown } from './Controls'
+import { useCandles } from '../hooks/useCandles'
+import { intervals, pairEvents } from '../lib/candles'
+import { indicatorSeries } from '../lib/indicators'
+import { colors, makePlot } from '../lib/marketPlot'
+import { baseAsset, dateTime, decimalText, reasonLabels, unitPrice } from '../lib/portfolio'
+import './MarketChart.css'
+
+const toggles = {
+  volume: 'Volume', ema20: 'EMA 20', ema50: 'EMA 50', ema100: 'EMA 100', bands: 'BB 20, 2',
+  rsi: 'RSI', macd: 'MACD', adx: 'ADX / DI',
+}
+const labels = { ...toggles, adx: 'ADX', middle: 'BB mid', upper: 'BB upper', lower: 'BB lower',
+  macdLine: 'MACD', signalLine: 'Signal', histogram: 'Hist', plusDI: '+DI', minusDI: '−DI' }
+const studyColors = { ...colors, upper: colors.bands, middle: colors.bands, lower: colors.bands,
+  macdLine: colors.macd, signalLine: colors.EXIT, plusDI: colors.BUY, minusDI: colors.SELL }
+const initial = { volume: true }
+const eventLabels = { BUY: 'Buy', SELL: 'Sell', EXIT: 'Forced sale', HOLD: 'Hold', SKIP: 'Skip' }
+
+function MarkerDetails({ items, asset }) {
+  return items.map((event, i) => <div className="marker-info" key={i}>
+    <strong style={{ color: colors[event.action] }}>{eventLabels[event.action]} · {asset}</strong>
+    <span>{dateTime(event.at)}:{new Date(event.at).toISOString().slice(17, 19)} UTC</span>
+    {event.quantity != null && <span>{decimalText(event.quantity)} {asset} @ {unitPrice(event.price)}</span>}
+    {event.next && <span>Switched to {baseAsset(event.next)} · rule-based exit</span>}
+    {event.confidence != null && <span>{event.signal} confidence {event.confidence.toFixed(2)}%</span>}
+    {event.reason && <span>{reasonLabels[event.reason] || event.reason}</span>}
+  </div>)
+}
+
+function Plot({ bars, studies, events, options, target, asset, reset }) {
+  const container = useRef(null)
+  const plot = useRef(null)
+  const previousRange = useRef(null)
+  const [cursor, setCursor] = useState(null)
+  const values = useMemo(() => indicatorSeries(bars, studies), [bars, studies])
+  const panes = ['rsi', 'macd', 'adx'].filter(key => studies[key]).length
+  useLayoutEffect(() => {
+    const instance = makePlot(container.current, studies, setCursor)
+    plot.current = instance
+    return () => {
+      previousRange.current = instance.range()
+      instance.dispose()
+    }
+  }, [studies])
+  useLayoutEffect(() => {
+    plot.current.update(bars, values, events)
+  }, [bars, values, events])
+  useLayoutEffect(() => {
+    plot.current.focus(target, previousRange.current)
+    previousRange.current = null
+  }, [studies, target, reset])
+
+  const index = bars.findIndex(b => b.time === cursor?.time)
+  const i = index < 0 ? bars.length - 1 : index
+  const bar = bars[i]
+  const hits = cursor ? events.filter(event => event.time === cursor.time) : []
+  return <>
+    <div className="ohlc-line">
+      <span>{dateTime(bar.time * 1000)} UTC</span>
+      {['open', 'high', 'low', 'close', ...(studies.volume ? ['volume'] : [])].map(key =>
+        <span key={key}>{key[0].toUpperCase()} <b className={bar.close >= bar.open ? 'positive' : 'negative'}>{decimalText(bar[key])}</b></span>)}
+    </div>
+    {Object.keys(values).length > 0 && <div className="study-readings">
+      {Object.entries(values).map(([key, series]) => <span key={key} style={{ color: studyColors[key] }}>
+        {labels[key]} {Number.isFinite(series[i]) ? decimalText(Number(series[i].toPrecision(7))) : '—'}
+      </span>)}
+    </div>}
+    <div className="plot-wrap">
+      <div ref={container} className="candle-plot" style={{ '--study-height': panes * 135 + 'px' }}
+        role="img" aria-label={`${asset} / USDT candlesticks, UTC. Drag to pan or pinch to zoom.`} />
+      {hits.length > 0 && <div className={`marker-tooltip ${cursor.right ? 'on-right' : ''}`}>
+        <MarkerDetails items={hits.slice(0, 2)} asset={asset} />
+        {hits.length > 2 && <small>+{hits.length - 2} more · Use Jump to event</small>}
+      </div>}
+    </div>
+    <div className="marker-legend">
+      {Object.entries(eventLabels).map(([action, label]) => {
+        if (['HOLD', 'SKIP'].includes(action)) return <button type="button" key={action}
+          style={{ '--study-color': colors[action] }} aria-pressed={Boolean(options.flags[action.toLowerCase()])}
+          onClick={() => options.toggle(action.toLowerCase())}>{label}</button>
+        return <span key={action}><i style={{ color: colors[action] }}>{action === 'BUY' ? '↑' : '↓'}</i> {label}</span>
+      })}
+      <span>Hover or tap a candle for its decisions</span>
+    </div>
+  </>
+}
+
+function ChartWindow({ symbol, interval, target, endTime, options, studies, events, reset }) {
+  const { bars, error, retry } = useCandles(symbol, interval, endTime)
+  return <>
+    {error && <div className="chart-warning" role="status">
+      {bars.length ? 'Showing last known candles.' : 'Candles unavailable.'} {error}
+      <button className="text-button" onClick={retry}>Retry</button>
+    </div>}
+    {!bars.length && !error && <div className="plot-loading">Loading {symbol} candles…</div>}
+    {!!bars.length && <Plot {...{ bars, studies, events, options, target, reset }} asset={baseAsset(symbol)} />}
+  </>
+}
+
+function PairChart({ symbol, rows, interval, studies, flags, setFlags }) {
+  const [jump, setJump] = useState('latest')
+  const [reset, setReset] = useState(0)
+  const events = useMemo(() => pairEvents(rows, symbol, interval, flags), [rows, symbol, interval, flags])
+  const eventOptions = useMemo(() => [
+    { value: 'latest', label: events.length ? 'Jump to event' : 'No visible events', icon: LocateFixed },
+    ...events.slice().reverse().map(event => ({
+      value: event.at + event.action, label: `${dateTime(event.at)} UTC · ${eventLabels[event.action]}`,
+      color: colors[event.action],
+    })),
+  ], [events])
+  const selection = events.find(event => event.at + event.action === jump)
+  const target = selection?.time
+  const [historicEnd, setHistoricEnd] = useState(null)
+  function go(value) {
+    const selected = events.find(event => event.at + event.action === value)
+    const step = intervals[interval] * 1000
+    const at = selected?.time * 1000
+    // Leave room to inspect how the price moved after an older trade.
+    setHistoricEnd(at < Date.now() - 900 * step ? at + 100 * step : null)
+    setJump(value)
+    setReset(n => n + 1)
+  }
+  function toggle(key) {
+    if (selection?.action.toLowerCase() === key) go('latest')
+    setFlags(old => ({ ...old, [key]: !old[key] }))
+  }
+  return <>
+    <div className="chart-navigation">
+      <Dropdown label="Jump to recorded event" icon={LocateFixed} disabled={!events.length} lazy
+        value={selection ? jump : 'latest'} onChange={go} options={eventOptions} />
+      <span>{historicEnd ? 'Historical window' : 'Latest candles'} · {interval} · USDT</span>
+      <button className="text-button" onClick={() => go('latest')}><RotateCcw size={13} /> Latest</button>
+    </div>
+    {selection && <div className="selected-trade"><MarkerDetails items={[selection]} asset={baseAsset(symbol)} /></div>}
+    <ChartWindow key={historicEnd} symbol={symbol} interval={interval} target={target} endTime={historicEnd}
+      options={{ flags, toggle }} studies={studies} events={events} reset={reset} />
+  </>
+}
+
+function MarketChart({ active, rows, timeframe }) {
+  const [pair, setPair] = useState('follow')
+  const [interval, setIntervalChoice] = useState(() => (intervals[timeframe] ? timeframe : '5m'))
+  const [studies, setStudies] = useState(initial)
+  const [flags, setFlags] = useState({})
+  const pairs = useMemo(() => [...new Set(rows.flatMap(row =>
+    [row.symbol, row.rotation?.from_symbol]).filter(Boolean))], [rows])
+  const symbol = pairs.includes(pair) ? pair : active
+  return <section className="panel market-chart" aria-label="Market chart">
+    <div className="panel-heading">
+      <h2><CandlestickChart size={17} /> Market chart</h2>
+      <Dropdown label="Chart pair" value={pair === symbol ? pair : 'follow'} onChange={setPair}
+        icon={pair === symbol ? Pin : Radio} options={[
+          { value: 'follow', label: `Follow active · ${baseAsset(active)} / USDT`, icon: Radio },
+          ...pairs.map(s => ({ value: s, label: `${baseAsset(s)} / USDT${active === s ? ' · Pin' : ''}`, icon: Pin })),
+        ]} />
+      <div className="range-tabs" aria-label="Chart interval">
+        {Object.keys(intervals).map(key => <button key={key} className={interval === key ? 'active' : ''}
+          aria-pressed={interval === key} onClick={() => setIntervalChoice(key)}>{key}</button>)}
+      </div>
+    </div>
+    <div className="study-controls" aria-label="Indicators">
+      {Object.entries(toggles).map(([key, label]) =>
+        <button key={key} aria-pressed={Boolean(studies[key])} style={{ '--study-color': colors[key] }}
+          onClick={() => setStudies(old => ({ ...old, [key]: !old[key] }))}>{label}</button>)}
+    </div>
+    <PairChart key={symbol + interval} {...{ symbol, interval, rows, studies, flags, setFlags }} />
+    <footer>
+      <span>Binance Spot · Indicators follow the displayed candles. See Activity for the original snapshots.</span>
+      <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™ © 2025 TradingView, Inc.</a>
+    </footer>
+  </section>
+}
+
+export default memo(MarketChart)
