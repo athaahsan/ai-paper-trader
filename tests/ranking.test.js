@@ -94,7 +94,7 @@ test('cache validated ranks for an hour and respect Retry-After without using ex
   assert.equal(calls, 3)
 })
 
-test('duplicate checks within the same 5m candle skip candle downloads until the next 5m interval', () => {
+test('duplicate checks within the same 5m candle skip ranking and candle downloads until the next 5m interval', () => {
   const gas = sandbox()
   let checks = 0, candles = 0
   gas.currentSession = () => ({ id: 'test', timeframe: '5m' })
@@ -106,10 +106,11 @@ test('duplicate checks within the same 5m candle skip candle downloads until the
   gas.runPaperTrader()
   gas.now += 120000
   gas.runPaperTrader()
+  assert.equal(checks, 0)
   assert.equal(candles, 0)
   gas.now += 180000
   assert.throws(() => gas.runPaperTrader(), /Reached next candle/)
-  assert.equal(checks, 3)
+  assert.equal(checks, 1)
   assert.equal(candles, 1)
 })
 
@@ -133,4 +134,26 @@ test('candleSnapshot uses 5m intervals from CONFIG.TIMEFRAME', () => {
 
   gas.requestJson = () => makeBars(900000)
   assert.throws(() => gas.candleSnapshot('BTCUSDT'), /Latest 5m candle snapshot is unavailable/)
+})
+
+test('freshMarket reuses cached exchangeInfo symbol without an extra exchangeInfo call', () => {
+  const gas = sandbox()
+  const urls = []
+  gas.requestJson = url => {
+    urls.push(url)
+    if (url.includes('/ticker/bookTicker')) return { symbol: 'BTCUSDT', bidPrice: '100', askPrice: '101' }
+    if (url.includes('/ticker/price')) return { symbol: 'BTCUSDT', price: '100.5' }
+    throw new Error('Unexpected request: ' + url)
+  }
+  const market = gas.freshMarket('BTCUSDT', {
+    symbol: 'BTCUSDT', baseAsset: 'BTC', quoteAsset: 'USDT', status: 'TRADING', isSpotTradingAllowed: true,
+    filters: [
+      { filterType: 'LOT_SIZE', minQty: '0.001', maxQty: '100', stepSize: '0.001' },
+      { filterType: 'MARKET_LOT_SIZE', minQty: '0.001', maxQty: '100', stepSize: '0.001' },
+      { filterType: 'NOTIONAL', minNotional: '5', applyMinToMarket: true, avgPriceMins: 0 },
+    ],
+  })
+  assert.equal(market.baseAsset, 'BTC')
+  assert.equal(urls.length, 2)
+  assert.ok(!urls.some(u => u.includes('/exchangeInfo')))
 })

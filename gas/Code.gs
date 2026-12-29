@@ -38,14 +38,14 @@ function runPaperTrader() {
     if (latest && (!latest.symbol || !latest.symbol.endsWith('USDT'))) {
       throw new Error('Invalid active pair in latest run');
     }
-    // A HOLD or a zero balance does not reset the active pair.
-    const leaders = topGainers(props.coinGeckoKey);
-    // Still check the ranking every trigger. Avoid downloading 1,000 bars
-    // again while the previously recorded candle is still forming.
+    // Skip CoinGecko and Binance calls while the previously recorded candle is still forming.
     if (latest && Date.parse(latest.candle_close_at) > Date.now()) {
       console.log('Already recorded this candle. Next interval starts ' + latest.candle_close_at);
       return;
     }
+    // A HOLD or a zero balance does not reset the active pair.
+    const symbolInfo = new Map();
+    const leaders = topGainers(props.coinGeckoKey, symbolInfo);
     symbol = latest && leaders.some(t => t.symbol === latest.symbol)
       ? latest.symbol : leaders[0].symbol;
 
@@ -72,7 +72,7 @@ function runPaperTrader() {
     // before/after columns refer to the new pair, starting AFTER the exit.
     if (latest && symbol !== latest.symbol) {
       try {
-        rotation = rotateOut(latest.symbol, balances, session.fee_rate);
+        rotation = rotateOut(latest.symbol, balances, session.fee_rate, symbolInfo.get(latest.symbol));
         balances = { cash: decimal(rotation.cash_after), asset: ZERO };
       } catch (error) {
         // Never relabel the old position if its exit could not be priced.
@@ -99,7 +99,7 @@ function runPaperTrader() {
 
     let market;
     try {
-      market = freshMarket(symbol); // After inference; use new ask/bid for paper fill.
+      market = freshMarket(symbol, symbolInfo.get(symbol)); // After inference; use new ask/bid for paper fill.
     } catch (error) {
       throw stageError('market_data_failed', error);
     }
@@ -176,7 +176,7 @@ function requestJson(url, options) {
   try { data = raw ? JSON.parse(raw) : null; }
   catch (_) { throw new Error(`Invalid JSON from remote API (HTTP ${status})`); }
   if (status < 200 || status >= 300) {
-    const message = data && (data.message || data.error || data.code);
+    const message = data && (data.msg || data.message || data.error || data.code);
     throw new Error(`Remote API HTTP ${status}: ${String(message || 'request failed').slice(0, 160)}`);
   }
   return data;
@@ -300,13 +300,20 @@ function rankingWindow(windowSize) {
   return value;
 }
 
-function topGainers(coinGeckoKey) {
+function topGainers(coinGeckoKey, symbolMap) {
   const windowSize = rankingWindow(CONFIG.RANK_WINDOW);
   const ranks = topMarketCaps(coinGeckoKey);
   const base = CONFIG.BINANCE_URL + '/api/v3';
   const exchange = requestJson(base + '/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
   if (!exchange || !Array.isArray(exchange.symbols)) {
     throw new Error('Binance ranking data unavailable');
+  }
+  if (symbolMap) {
+    for (const s of exchange.symbols) {
+      if (s.status === 'TRADING' && s.isSpotTradingAllowed && s.quoteAsset === 'USDT') {
+        symbolMap.set(s.symbol, s);
+      }
+    }
   }
   const pairs = exchange.symbols.filter(s =>
     s.status === 'TRADING' && s.isSpotTradingAllowed && s.quoteAsset === 'USDT' &&
@@ -330,7 +337,7 @@ function topGainers(coinGeckoKey) {
   return ranked.slice(0, 3);
 }
 
-function rotateOut(symbol, balances, feeRate) {
+function rotateOut(symbol, balances, feeRate, symbolInfo) {
   const exit = {
     from_symbol: symbol,
     cash_before: formatDecimal(balances.cash),
@@ -340,7 +347,7 @@ function rotateOut(symbol, balances, feeRate) {
   if (balances.asset === ZERO) return exit;
   // Paper-only full liquidation includes fractional dust left by buy fees.
   // Only this mandatory exit bypasses normal sizing and order filters.
-  const market = freshMarket(symbol);
+  const market = freshMarket(symbol, symbolInfo);
   const proceeds = market.bid * balances.asset / SCALE;
   if (proceeds <= ZERO) throw new Error('Invalid liquidation value for ' + symbol);
   const fee = proceeds * decimal(feeRate) / SCALE;
@@ -661,13 +668,16 @@ function askDecisionModel(props, indicators) {
   };
 }
 
-function freshMarket(instrument) {
+function freshMarket(instrument, cachedSymbol) {
   const pair = encodeURIComponent(instrument);
   const base = `${CONFIG.BINANCE_URL}/api/v3`;
   const book = requestJson(`${base}/ticker/bookTicker?symbol=${pair}`);
   const last = requestJson(`${base}/ticker/price?symbol=${pair}`);
-  const exchange = requestJson(`${base}/exchangeInfo?symbol=${pair}`);
-  const symbol = exchange.symbols && exchange.symbols[0];
+  let symbol = cachedSymbol;
+  if (!symbol) {
+    const exchange = requestJson(`${base}/exchangeInfo?symbol=${pair}`);
+    symbol = exchange.symbols && exchange.symbols[0];
+  }
   if (!symbol || symbol.symbol !== instrument || symbol.status !== 'TRADING' ||
       !symbol.isSpotTradingAllowed || symbol.quoteAsset !== 'USDT' ||
       book.symbol !== instrument || last.symbol !== instrument) {
