@@ -1,24 +1,25 @@
 import { useState } from 'react'
 import { Coins, Radar } from 'lucide-react'
 import { Hint } from './Controls'
-import { age, baseAsset, coinIconUrls, dateTime, inputTime, percent, unitPrice } from '../lib/portfolio'
+import { age, baseAsset, coinIconUrls, dateTime, inputTime, percent, rankingWindow, topGainersList, unitPrice } from '../lib/portfolio'
 
-function CoinIcon({ asset }) {
+export function CoinIcon({ asset, className = 'asset-icon', size = 20, bare = false }) {
   const urls = coinIconUrls(asset)
   const [index, setIndex] = useState(0)
   const src = urls[index]
-  if (!src) return <span className="asset-icon"><Coins size={20} /></span>
-  return <span className="asset-icon has-logo">
+  if (!src) return bare ? <Coins size={size} /> : <span className={className}><Coins size={size} /></span>
+  return <span className={`${className} has-logo`}>
     <img src={src} alt={`${asset} logo`} referrerPolicy="no-referrer" decoding="async"
       onError={() => setIndex(i => i + 1)} />
   </span>
 }
 
 export function Ranking({ run }) {
-  const leaders = run?.indicators?.top_gainers_24h
-  if (!Array.isArray(leaders) || !leaders.length) return null
-  return <section className="ranking" aria-label="Recorded 24-hour gainers">
-    <div><strong>Top gainers · 24h{leaders.every(coin => coin.market_cap_rank) && ' · Top 100 by cap'}</strong><small>Run at {dateTime(inputTime(run))} UTC</small></div>
+  const leaders = topGainersList(run)
+  if (!leaders) return null
+  const windowLabel = rankingWindow(run) || '8h'
+  return <section className="ranking" aria-label={`Recorded ${windowLabel} gainers`}>
+    <div><strong>Top gainers · {windowLabel}{leaders.every(coin => coin.market_cap_rank) && ' · Top 100 by cap'}</strong><small>Run at {dateTime(inputTime(run))} UTC</small></div>
     <ol>{leaders.map(({ symbol, change_percent, market_cap_rank }, index) =>
       <li key={symbol} className={symbol === run.symbol ? 'active-pair' : ''}>
         <span>#{index + 1}</span>
@@ -35,7 +36,7 @@ export default function Market({ run, session, quote, fresh, now }) {
   if (!run) return <div className="market-strip">
     <div className="market-identity"><span className="asset-icon"><Radar size={20} /></span>
       <div><strong>Waiting for the first pair</strong>
-        <small>The first run selects the largest 24-hour gain among Binance Spot USDT pairs in CoinGecko’s top 100 by market cap.</small>
+        <small>The first run selects the largest 8h gain among Binance Spot USDT pairs in CoinGecko’s top 100 by market cap.</small>
       </div>
     </div>
   </div>

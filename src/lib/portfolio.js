@@ -82,10 +82,19 @@ export function candleStatus(run) {
   return run?.indicators?.last_candle_is_closed === false ? 'Forming at snapshot' : 'Completed candles'
 }
 
+export function topGainersList(run) {
+  const leaders = run?.indicators?.top_gainers || run?.indicators?.top_gainers_24h
+  return Array.isArray(leaders) && leaders.length ? leaders : null
+}
+
+export function rankingWindow(run) {
+  return run?.indicators?.top_gainers_window || (run?.indicators?.top_gainers_24h ? '24h' : null)
+}
+
 // These saved metadata fields are not sent to the model by the GAS.
 export function modelInputs(run) {
   return Object.fromEntries(Object.entries(run?.indicators || {}).filter(([key]) =>
-    !['snapshot_at', 'candle_open_at', 'last_candle_is_closed', 'top_gainers_24h'].includes(key)))
+    !['snapshot_at', 'candle_open_at', 'last_candle_is_closed', 'top_gainers', 'top_gainers_window', 'top_gainers_24h'].includes(key)))
 }
 
 export function isRunStale(run, session, now) {

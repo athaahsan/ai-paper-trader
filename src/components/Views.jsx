@@ -1,5 +1,5 @@
 import { CircleHelp, Code2, Database, ShieldCheck, SlidersHorizontal, Zap } from 'lucide-react'
-import { amount, candleStatus, dateTime, decimalText, inputTime, modelInputs, modelName, money, number } from '../lib/portfolio'
+import { amount, candleStatus, dateTime, decimalText, inputTime, modelInputs, modelName, money, number, rankingWindow } from '../lib/portfolio'
 import { Empty } from './Panels'
 
 const indicatorLabels = {
@@ -28,8 +28,9 @@ export function Indicators({ run, session, onDetails }) {
 export function Strategy({ session, run }) {
   const threshold = number(session?.probability_threshold)
   const min = number(session?.min_trade_fraction), max = number(session?.max_trade_fraction)
+  const windowLabel = rankingWindow(run) || '8h'
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
-    ['01', 'Select the pair', 'Each run starts with CoinGecko’s top 100 by market cap, including stablecoins. It ranks available Binance Spot USDT pairs by their rolling 24-hour percentage change. The trader starts with the leader and keeps the pair while it ranks in the top three, even with zero holdings.'],
+    ['01', 'Select the pair', `Each run starts with CoinGecko’s top 100 by market cap, including stablecoins. It ranks available Binance Spot USDT pairs by their rolling ${windowLabel} percentage change. The trader starts with the leader and keeps the pair while it ranks in the top three, even with zero holdings.`],
     ['02', 'Switch when the pair leaves the top three', 'The trader sells the entire old position at the bid, deducts the fee and evaluates the new leader in the same run. This forced sale bypasses the confidence threshold, trade sizing and order minimums.'],
     ['03', 'Read the market', `Google Apps Script calculates indicators from ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles, including the current forming candle at capture time. The script requires at least 300 candles to calculate the indicators.`],
     ['04', 'Ask Gemini', 'Gemini receives the technical indicators for the selected pair and returns buy and sell probabilities. The ranking stays separate from the model inputs.'],

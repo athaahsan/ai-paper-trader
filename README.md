@@ -69,6 +69,9 @@ There is intentionally no trigger-management code in `Code.gs`. Configure it man
 2. Copy the entire file into Google Apps Script and **Save**.
 3. Run `runPaperTrader` once manually to verify logs before relying on the timer.
 
+### Changing the ranking window (`CONFIG.RANK_WINDOW`)
+Edit `CONFIG.RANK_WINDOW` in [gas/Code.gs](gas/Code.gs) (supports Binance rolling windows: `1m`–`59m`, `1h`–`23h`, `1d`–`7d`; currently `'8h'`), paste into Apps Script, and save. The dashboard reads the saved `top_gainers_window` automatically while older runs keep their recorded label (`24h`).
+
 ### Changing the model
 Edit `CONFIG.MODEL` in [gas/Code.gs](gas/Code.gs) (not in Supabase), paste into Apps Script, and save. Each run records the exact `model_id` returned by OpenRouter.
 
@@ -112,14 +115,14 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 
 ### Pair selection & rotation
 - GAS caches [CoinGecko's top 100 by market cap](https://docs.coingecko.com/demo/reference/coins-markets) for 1 hour (including stablecoins).
-- Each run matches uppercase symbols to active Binance Spot USDT pairs (`data-api.binance.vision`) and ranks matches by Binance's rolling 24-hour percentage change. No lower-ranked coins fill missing pairs, and if CoinGecko or Binance ranking data is incomplete, execution stops before trading.
+- Each run matches uppercase symbols to active Binance Spot USDT pairs (`data-api.binance.vision`) and ranks matches by Binance's rolling percentage change over `CONFIG.RANK_WINDOW` (`8h` via `/api/v3/ticker`). No lower-ranked coins fill missing pairs, and if CoinGecko or Binance ranking data is incomplete, execution stops before trading.
 - The bot starts with the **#1** gainer and **keeps that pair while it remains in the top 3**, even with zero holdings.
 - When the active pair drops out of the top 3, GAS sells the entire remaining position at the current bid (bypassing confidence threshold, sizing, and order minimums), deducts the 0.1% fee, and evaluates the new #1 leader in the same atomic run.
 - The `rotation` JSONB field records the previous pair and any forced exit. The row's ordinary `cash_before`/`asset_before` and decision apply to the new pair *after* that exit. A switch with zero holdings creates no exit trade; a forced exit plus a new buy counts as two trades in one run.
 
 ### Decision & execution rules
 - GAS fetches up to 1,000 candles (minimum 300 required) on `CONFIG.TIMEFRAME`, including the currently forming candle, and computes EMA (20/50/100), RSI (14), MACD histogram (12/26/9), Bollinger Bands (20, 2), and ADX/+DI/−DI (14).
-- Only technical indicators are sent to Gemini; `top_gainers_24h` and candle timing metadata (`snapshot_at`, `candle_open_at`, `last_candle_is_closed`) are stored alongside them in `indicators` for the dashboard.
+- Only technical indicators are sent to Gemini; `top_gainers`, `top_gainers_window`, and candle timing metadata (`snapshot_at`, `candle_open_at`, `last_candle_is_closed`) are stored alongside them in `indicators` for the dashboard.
 - Signals below `probability_threshold` (67%) result in `HOLD`. Qualifying signals scale linearly from `min_trade_fraction` (5%) to `max_trade_fraction` (10%), check Binance lot/notional filters and `minimum_trade_usdt` ($5), and fill at a fresh post-inference ask (BUY) or bid (SELL) with a 0.1% fee.
 
 ---

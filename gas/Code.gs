@@ -3,6 +3,7 @@
 // Also set COINGECKO_DEMO_API_KEY. Manage the timer in the Apps Script Triggers panel.
 const CONFIG = {
   TIMEFRAME: '5m',
+  RANK_WINDOW: '8h',
   CAP_CACHE_MS: 60 * 60 * 1000,
   MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
   BINANCE_URL: 'https://data-api.binance.vision',
@@ -55,7 +56,8 @@ function runPaperTrader() {
       // This identifies the candle's scheduled end, even before it has closed.
       candleCloseAt = new Date(last.closeTime + 1).toISOString();
       indicators = {
-        top_gainers_24h: leaders,
+        top_gainers: leaders,
+        top_gainers_window: CONFIG.RANK_WINDOW,
         snapshot_at: new Date(snapshot.observedAt).toISOString(),
         candle_open_at: new Date(last.openTime).toISOString(),
         last_candle_is_closed: last.closeTime + 1 <= snapshot.observedAt,
@@ -285,24 +287,41 @@ function validateMarketCaps(coins) {
   return byAsset;
 }
 
+function rankingWindow(windowSize) {
+  const value = typeof windowSize === 'string' ? windowSize.trim() : '';
+  const match = /^([1-9]\d*)([mhd])$/.exec(value);
+  const amount = match ? Number(match[1]) : 0;
+  const valid = match && (
+    (match[2] === 'm' && amount <= 59) ||
+    (match[2] === 'h' && amount <= 23) ||
+    (match[2] === 'd' && amount <= 7)
+  );
+  if (!valid) throw new Error('Unsupported Binance ranking window: ' + windowSize);
+  return value;
+}
+
 function topGainers(coinGeckoKey) {
+  const windowSize = rankingWindow(CONFIG.RANK_WINDOW);
   const ranks = topMarketCaps(coinGeckoKey);
   const base = CONFIG.BINANCE_URL + '/api/v3';
   const exchange = requestJson(base + '/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
-  const tickers = requestJson(base + '/ticker/24hr');
-  if (!exchange || !Array.isArray(exchange.symbols) || !Array.isArray(tickers)) {
+  if (!exchange || !Array.isArray(exchange.symbols)) {
     throw new Error('Binance ranking data unavailable');
   }
   const pairs = exchange.symbols.filter(s =>
     s.status === 'TRADING' && s.isSpotTradingAllowed && s.quoteAsset === 'USDT' &&
     ranks.has(s.baseAsset));
-  const changes = new Map(tickers.map(t => [t.symbol, t.priceChangePercent]));
   // An incomplete ranking must not trigger a sale.
   if (pairs.length < 3) throw new Error('Incomplete Binance spot market list');
+  if (pairs.length > 100) throw new Error('Too many Binance spot pairs for rolling ticker');
+  const symbols = encodeURIComponent(JSON.stringify(pairs.map(p => p.symbol)));
+  const tickers = requestJson(`${base}/ticker?symbols=${symbols}&windowSize=${encodeURIComponent(windowSize)}`);
+  if (!Array.isArray(tickers)) throw new Error('Binance ranking data unavailable');
+  const changes = new Map(tickers.map(t => [t.symbol, t.priceChangePercent]));
   const ranked = pairs.map(pair => {
     const raw = changes.get(pair.symbol);
     if (typeof raw !== 'string' || !raw.trim() || !Number.isFinite(Number(raw))) {
-      throw new Error('Missing 24h change for ' + pair.symbol);
+      throw new Error(`Missing ${windowSize} change for ${pair.symbol}`);
     }
     return { symbol: pair.symbol, change_percent: Number(raw), market_cap_rank: ranks.get(pair.baseAsset) };
   });

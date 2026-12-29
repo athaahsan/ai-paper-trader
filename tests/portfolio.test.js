@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   baseAsset, coinIconUrls, costTotals, decimalText, equityPoints, marketQuote, modelInputs,
-  modelName, portfolio, tradeCount, unitPrice,
+  modelName, portfolio, rankingWindow, topGainersList, tradeCount, unitPrice,
 } from '../src/lib/portfolio.js'
 
 const session = { initial_cash_usdt: '1000' }
@@ -58,9 +58,19 @@ test('historical points use the mark recorded for each pair', () => {
 })
 
 test('ranking and timing metadata stay outside model inputs', () => {
-  const indicators = { top_gainers_24h: [], snapshot_at: 'time', last_candle_is_closed: false, candle_open_at: 'time' }
+  const indicators = {
+    top_gainers: [{ symbol: 'PUMPUSDT', change_percent: 4 }],
+    top_gainers_window: '8h',
+    top_gainers_24h: [],
+    snapshot_at: 'time',
+    last_candle_is_closed: false,
+    candle_open_at: 'time',
+  }
   assert.deepEqual(modelInputs({ indicators }), {})
   assert.deepEqual(modelInputs({ indicators: { ...indicators, ema_20: 1e-8 } }), { ema_20: 1e-8 })
+  assert.equal(rankingWindow({ indicators }), '8h')
+  assert.equal(topGainersList({ indicators })[0].symbol, 'PUMPUSDT')
+  assert.equal(rankingWindow({ indicators: { top_gainers_24h: [{ symbol: 'SOLUSDT' }] } }), '24h')
 })
 
 test('preserve small prices, signed indicators and numeric asset prefixes', () => {

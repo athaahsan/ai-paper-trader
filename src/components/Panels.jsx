@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Coins, ChevronLeft, ChevronRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
+import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
-import { age, amount, baseAsset, dateTime, decimalText, hasExit, isRunStale, money, number, reasonLabels, runTime, unitPrice } from '../lib/portfolio'
+import { CoinIcon } from './Market'
+import { age, amount, baseAsset, dateTime, decimalText, hasExit, isRunStale, money, number, rankingWindow, reasonLabels, runTime, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function Badge({ action }) { return <span className={`badge ${String(action || 'waiting').toLowerCase()}`}>{action || 'WAITING'}</span> }
 export function Empty({ title, children, icon: Icon = Activity }) { return <div className="empty"><Icon size={30} strokeWidth={1.2} /><h3>{title}</h3><p>{children}</p></div> }
@@ -28,7 +29,7 @@ export function Decision({ run, session, now, onDetails }) {
 export function Allocation({ values, asset }) {
   const allocation = values.allocation
   return <section className="panel allocation-panel"><div className="panel-heading"><h2>Asset allocation</h2><Layers3 size={16} className="muted" /></div>
-    <div className="allocation-body"><div className={`donut ${allocation === null ? 'empty-donut' : ''}`} style={{ '--allocation': `${allocation ?? 0}%` }} role="img" aria-label={allocation === null ? 'Allocation unavailable' : `${allocation.toFixed(1)}% ${asset || 'crypto'}, ${(100 - allocation).toFixed(1)}% cash`}><div><Coins size={22} /><strong>{allocation === null ? '—' : `${allocation.toFixed(1)}%`}</strong><span>in {asset || 'crypto'}</span></div></div>
+    <div className="allocation-body"><div className={`donut ${allocation === null ? 'empty-donut' : ''}`} style={{ '--allocation': `${allocation ?? 0}%` }} role="img" aria-label={allocation === null ? 'Allocation unavailable' : `${allocation.toFixed(1)}% ${asset || 'crypto'}, ${(100 - allocation).toFixed(1)}% cash`}><div><CoinIcon key={asset} asset={asset} className="donut-icon" size={16} bare /><strong>{allocation === null ? '—' : `${allocation.toFixed(1)}%`}</strong><span>in {asset || 'crypto'}</span></div></div>
     <div className="allocation-legend"><div><i className="orange-dot" /><span>Asset value<strong>{money(values.assetValue)}</strong></span><small>{asset || '—'}</small></div><div><i className="cash-dot" /><span>Available cash<strong>{money(values.cash)}</strong></span><small>USDT</small></div></div></div>
     <p className="panel-footnote">{asset ? `Allocation moves with trades and the ${asset} price.` : 'The session starts entirely in USDT.'}</p>
   </section>
@@ -42,13 +43,14 @@ function exportRuns(runs) {
     'sell_probability', 'fill_price', 'quantity_asset', 'notional_usdt', 'fee_asset', 'fee_amount',
     'fee_equivalent_usdt', 'openrouter_cost_usd', 'cash_before', 'asset_before', 'cash_after', 'asset_after',
     'mark_price', 'model_id', 'skip_reason', 'error_code', ...rotationFields.map(key => 'rotation_' + key),
-    'top_gainers_24h']
+    'top_gainers_window', 'top_gainers']
   const escape = value => { const text = String(value ?? ''); return `"${(/^[=+@-]/.test(text) ? "'" + text : text).replaceAll('"', '""')}"` }
   const text = [fields.join(','), ...runs.map(run => {
     const record = { ...run, decision_at: runTime(run), snapshot_at: run.indicators?.snapshot_at,
       candle_open_at: run.indicators?.candle_open_at, last_candle_is_closed: run.indicators?.last_candle_is_closed }
     for (const key of rotationFields) record['rotation_' + key] = run.rotation?.[key]
-    record.top_gainers_24h = JSON.stringify(run.indicators?.top_gainers_24h)
+    record.top_gainers_window = rankingWindow(run)
+    record.top_gainers = JSON.stringify(topGainersList(run))
     return fields.map(field => escape(record[field])).join(',')
   })].join('\r\n')
   const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8;' }))

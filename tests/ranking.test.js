@@ -40,9 +40,13 @@ function rank(list) {
       return list
     }
     if (url.includes('/exchangeInfo')) return { symbols }
-    assert.ok(url.endsWith('/ticker/24hr'))
-    return symbols.map(({ symbol, baseAsset }) => ({
-      symbol, priceChangePercent: String(changes[baseAsset]), quoteVolume: '1',
+    const parsed = new URL(url)
+    assert.equal(parsed.pathname, '/api/v3/ticker')
+    assert.equal(parsed.searchParams.get('windowSize'), '8h')
+    const requested = JSON.parse(parsed.searchParams.get('symbols'))
+    assert.ok(!requested.includes('TOKEN101USDT'))
+    return requested.map(symbol => ({
+      symbol, priceChangePercent: String(changes[symbol.slice(0, -4)]), quoteVolume: '1',
     }))
   }
   return Array.from(gas.topGainers('demo'), item => ({ ...item }))
