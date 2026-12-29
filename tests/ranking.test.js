@@ -157,3 +157,50 @@ test('freshMarket reuses cached exchangeInfo symbol without an extra exchangeInf
   assert.equal(urls.length, 2)
   assert.ok(!urls.some(u => u.includes('/exchangeInfo')))
 })
+
+test('binanceJson retries HTTP 418 and 429 up to twice, but fails immediately on other errors', () => {
+  const gas = sandbox()
+  const sleeps = []
+  gas.Utilities = { sleep: ms => sleeps.push(ms) }
+  let calls = 0
+  const responses = [
+    { code: 418, body: JSON.stringify({ code: -1003, msg: 'IP banned' }) },
+    { code: 429, body: JSON.stringify({ code: -1003, msg: 'Too many requests' }) },
+    { code: 200, body: JSON.stringify({ ok: true }) },
+  ]
+  gas.UrlFetchApp = { fetch() {
+    const next = responses[calls++]
+    return {
+      getResponseCode: () => next.code,
+      getHeaders: () => ({}),
+      getContentText: () => next.body,
+    }
+  } }
+  assert.deepEqual({ ...gas.binanceJson('/api/v3/ticker/price?symbol=BTCUSDT') }, { ok: true })
+  assert.equal(calls, 3)
+  assert.deepEqual(sleeps, [500, 500])
+
+  calls = 0
+  gas.UrlFetchApp = { fetch() {
+    calls++
+    return {
+      getResponseCode: () => 400,
+      getHeaders: () => ({}),
+      getContentText: () => JSON.stringify({ code: -1121, msg: 'Invalid symbol.' }),
+    }
+  } }
+  assert.throws(() => gas.binanceJson('/api/v3/ticker/price?symbol=BAD'), /Invalid symbol/)
+  assert.equal(calls, 1)
+
+  calls = 0
+  gas.UrlFetchApp = { fetch() {
+    calls++
+    return {
+      getResponseCode: () => 418,
+      getHeaders: () => ({}),
+      getContentText: () => JSON.stringify({ code: -1003, msg: 'IP banned' }),
+    }
+  } }
+  assert.throws(() => gas.binanceJson('/api/v3/ticker/price?symbol=BTCUSDT'), /HTTP 418: IP banned/)
+  assert.equal(calls, 3)
+})

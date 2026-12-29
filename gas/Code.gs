@@ -166,6 +166,7 @@ function requestJson(url, options) {
   const status = response.getResponseCode();
   if (status === 429) {
     const error = new Error('HTTP 429: rate limit reached');
+    error.status = status;
     const headers = response.getHeaders();
     const retry = headers['Retry-After'] || headers['retry-after'];
     error.retryAt = /^\d+$/.test(retry) ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
@@ -177,9 +178,23 @@ function requestJson(url, options) {
   catch (_) { throw new Error(`Invalid JSON from remote API (HTTP ${status})`); }
   if (status < 200 || status >= 300) {
     const message = data && (data.msg || data.message || data.error || data.code);
-    throw new Error(`Remote API HTTP ${status}: ${String(message || 'request failed').slice(0, 160)}`);
+    const error = new Error(`Remote API HTTP ${status}: ${String(message || 'request failed').slice(0, 160)}`);
+    error.status = status;
+    throw error;
   }
   return data;
+}
+
+function binanceJson(path) {
+  const url = CONFIG.BINANCE_URL + path;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return requestJson(url);
+    } catch (error) {
+      if ((error.status !== 418 && error.status !== 429) || attempt === 2) throw error;
+      Utilities.sleep(500);
+    }
+  }
 }
 
 function supabaseRequest(props, table, query, method, body) {
@@ -303,8 +318,7 @@ function rankingWindow(windowSize) {
 function topGainers(coinGeckoKey, symbolMap) {
   const windowSize = rankingWindow(CONFIG.RANK_WINDOW);
   const ranks = topMarketCaps(coinGeckoKey);
-  const base = CONFIG.BINANCE_URL + '/api/v3';
-  const exchange = requestJson(base + '/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
+  const exchange = binanceJson('/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
   if (!exchange || !Array.isArray(exchange.symbols)) {
     throw new Error('Binance ranking data unavailable');
   }
@@ -322,7 +336,7 @@ function topGainers(coinGeckoKey, symbolMap) {
   if (pairs.length < 3) throw new Error('Incomplete Binance spot market list');
   if (pairs.length > 100) throw new Error('Too many Binance spot pairs for rolling ticker');
   const symbols = encodeURIComponent(JSON.stringify(pairs.map(p => p.symbol)));
-  const tickers = requestJson(`${base}/ticker?symbols=${symbols}&windowSize=${encodeURIComponent(windowSize)}`);
+  const tickers = binanceJson(`/api/v3/ticker?symbols=${symbols}&windowSize=${encodeURIComponent(windowSize)}`);
   if (!Array.isArray(tickers)) throw new Error('Binance ranking data unavailable');
   const changes = new Map(tickers.map(t => [t.symbol, t.priceChangePercent]));
   const ranked = pairs.map(pair => {
@@ -370,9 +384,8 @@ function candleIntervalMs(timeframe) {
 function candleSnapshot(symbol) {
   const interval = candleIntervalMs(CONFIG.TIMEFRAME);
   for (let attempt = 0; attempt < 3; attempt++) {
-    const url = `${CONFIG.BINANCE_URL}/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
-      `&interval=${CONFIG.TIMEFRAME}&limit=${CONFIG.CANDLE_COUNT}`;
-    const raw = requestJson(url);
+    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
+      `&interval=${CONFIG.TIMEFRAME}&limit=${CONFIG.CANDLE_COUNT}`);
     const observedAt = Date.now();
     if (!Array.isArray(raw)) throw new Error('Binance klines were not an array');
     const expectedOpen = Math.floor(observedAt / interval) * interval;
@@ -670,12 +683,11 @@ function askDecisionModel(props, indicators) {
 
 function freshMarket(instrument, cachedSymbol) {
   const pair = encodeURIComponent(instrument);
-  const base = `${CONFIG.BINANCE_URL}/api/v3`;
-  const book = requestJson(`${base}/ticker/bookTicker?symbol=${pair}`);
-  const last = requestJson(`${base}/ticker/price?symbol=${pair}`);
+  const book = binanceJson(`/api/v3/ticker/bookTicker?symbol=${pair}`);
+  const last = binanceJson(`/api/v3/ticker/price?symbol=${pair}`);
   let symbol = cachedSymbol;
   if (!symbol) {
-    const exchange = requestJson(`${base}/exchangeInfo?symbol=${pair}`);
+    const exchange = binanceJson(`/api/v3/exchangeInfo?symbol=${pair}`);
     symbol = exchange.symbols && exchange.symbols[0];
   }
   if (!symbol || symbol.symbol !== instrument || symbol.status !== 'TRADING' ||
@@ -706,7 +718,7 @@ function freshMarket(instrument, cachedSymbol) {
     if (!applyMin && !applyMax) continue;
     const minutes = Number(f.avgPriceMins || 0);
     if (minutes > 0) {
-      const avg = requestJson(`${base}/avgPrice?symbol=${pair}`);
+      const avg = binanceJson(`/api/v3/avgPrice?symbol=${pair}`);
       if (Number(avg.mins) !== minutes) throw new Error('Binance average-price window differs from filter');
       filterPrice = decimal(avg.price);
     }
