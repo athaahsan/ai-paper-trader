@@ -69,8 +69,11 @@ There is intentionally no trigger-management code in `Code.gs`. Configure it man
 2. Copy the entire file into Google Apps Script and **Save**.
 3. Run `runPaperTrader` once manually to verify logs before relying on the timer.
 
-### Changing the ranking window or switch threshold
-Edit `CONFIG.RANK_WINDOW` (Binance rolling window: `1m`–`59m`, `1h`–`23h`, `1d`–`7d`; currently `'8h'`) or `CONFIG.SWITCH_LEAD_THRESHOLD` (relative lead required to switch pairs; currently `0.05` = `5%`) in [gas/Code.gs](gas/Code.gs), paste into Apps Script, and save. The dashboard reads the saved `top_gainers_window` and `switch_lead_threshold` automatically while older runs keep their recorded labels.
+### Changing TP/SL targets, buy sizing, or fee rates
+`take_profit_percent`, `stop_loss_percent`, `min_trade_fraction`, `max_trade_fraction`, `buy_fee_rate`, and `sell_fee_rate` all live on `ai_paper_trader_sessions` in Supabase. Both GAS and the dashboard read them automatically—no GAS re-paste or frontend redeploy needed.
+
+### Changing the ranking window
+Edit `CONFIG.RANK_WINDOW` (Binance rolling window: `1m`–`59m`, `1h`–`23h`, `1d`–`7d`; currently `'8h'`) in [gas/Code.gs](gas/Code.gs), paste into Apps Script, and save. The dashboard reads the saved `top_gainers_window` automatically while older runs keep their recorded labels.
 
 ### Changing the model
 Edit `CONFIG.MODEL` in [gas/Code.gs](gas/Code.gs) (not in Supabase), paste into Apps Script, and save. Each run records the exact `model_id` returned by OpenRouter.
@@ -97,9 +100,14 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
   ```sql
   insert into public.ai_paper_trader_sessions (
     name, timeframe, initial_cash_usdt, probability_threshold,
-    min_trade_fraction, max_trade_fraction, minimum_trade_usdt, fee_rate
+    min_trade_fraction, max_trade_fraction, minimum_trade_usdt,
+    fee_rate, buy_fee_rate, sell_fee_rate,
+    take_profit_percent, stop_loss_percent
   ) values (
-    'Gemini paper trading', '5m', 1000, 0.67, 0.05, 0.10, 5, 0.001
+    'Gemini paper trading', '5m', 1000, 0.67,
+    0.25, 0.50, 5,
+    0.001, 0.001, 0.001,
+    0.02, 0.02
   );
   ```
 - **Wipe runs on the current session:** Pause the GAS trigger, delete rows from `ai_paper_trader_runs`, then re-enable the trigger.
@@ -113,24 +121,30 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 
 ## Trading mechanism
 
-### Pair selection & rotation
+### 1. Pair selection when flat (100% USDT)
 - GAS caches [CoinGecko's top 100 by market cap](https://docs.coingecko.com/demo/reference/coins-markets) for 1 hour (including stablecoins).
-- Each run matches uppercase symbols to active Binance Spot USDT pairs (`data-api.binance.vision`) and ranks matches by Binance's rolling percentage change over `CONFIG.RANK_WINDOW` (`8h` via `/api/v3/ticker`). No lower-ranked coins fill missing pairs, and if CoinGecko or Binance ranking data is incomplete, execution stops before trading.
-- The bot starts with the **#1** gainer and **keeps that pair** (even with zero holdings) until `#1` pulls ahead by at least `CONFIG.SWITCH_LEAD_THRESHOLD` (`5%`) in relative gain: `(1 + leader_gain) / (1 + active_gain) - 1 >= 0.05`, or until the active pair leaves CoinGecko's top 100.
-- When that switch threshold triggers, GAS sells the entire remaining position at the current bid (bypassing confidence threshold, sizing, and order minimums), deducts the 0.1% fee, and evaluates the new #1 leader in the same atomic run.
-- The `rotation` JSONB field records the previous pair and any forced exit. The row's ordinary `cash_before`/`asset_before` and decision apply to the new pair *after* that exit. A switch with zero holdings creates no exit trade; a forced exit plus a new buy counts as two trades in one run.
+- Each flat run matches uppercase symbols to active Binance Spot USDT pairs (`data-api.binance.vision`), ranks matches by Binance's rolling percentage change over `CONFIG.RANK_WINDOW` (`8h` via `/api/v3/ticker`), and selects the **#1** gainer.
+- If the #1 pair changed since the previous flat run, `rotation` records the zero-quantity pair switch without a sale.
 
-### Decision & execution rules
-- GAS fetches up to 1,000 candles (minimum 300 required) on `CONFIG.TIMEFRAME`, including the currently forming candle, and computes EMA (20/50/100), RSI (14), MACD histogram (12/26/9), Bollinger Bands (20, 2), and ADX/+DI/−DI (14).
-- Only technical indicators are sent to Gemini; `top_gainers`, `top_gainers_window`, `switch_lead_threshold`, `leader_relative_lead`, `active_pair_rank`, and candle timing metadata (`snapshot_at`, `candle_open_at`, `last_candle_is_closed`) are stored alongside them in `indicators` for the dashboard.
-- Signals below `probability_threshold` (67%) result in `HOLD`. Qualifying signals scale linearly from `min_trade_fraction` (5%) to `max_trade_fraction` (10%), check Binance lot/notional filters and `minimum_trade_usdt` ($5), and fill at a fresh post-inference ask (BUY) or bid (SELL) with a 0.1% fee.
+### 2. Entry decision (Gemini)
+- GAS fetches up to 1,000 candles (minimum 300 required) on `CONFIG.TIMEFRAME` (`5m`), including the currently forming candle, and computes EMA (20/50/100), RSI (14), MACD histogram (12/26/9), Bollinger Bands (20, 2), and ADX/+DI/−DI (14).
+- Only technical indicators are sent to Gemini; ranking and timing metadata stay separate in `indicators` for the dashboard.
+- Signals below `probability_threshold` (67%) result in `HOLD`. A `SELL` signal while flat logs `SKIP` (`no_asset`).
+- A qualifying `BUY` scales linearly from `min_trade_fraction` (`25%`) to `max_trade_fraction` (`50%`) of available cash, checks Binance lot/notional filters and `minimum_trade_usdt` ($5), fills at a fresh post-inference ask, and deducts `buy_fee_rate` (`0.1%`) in the base asset.
+
+### 3. Position lock & deterministic exit
+- While holding (`asset > 0`), pair rotation, CoinGecko ranking, extra buys, and Gemini inference are disabled.
+- Each `5m` run checks a fresh Binance bid price against the opening `BUY` run's USDT cost (`notional_usdt`), calculating exact **net PnL** after both `buy_fee_rate` (already deducted from held asset) and `sell_fee_rate` (`0.1%`).
+- When net PnL reaches `+take_profit_percent` (`+2%`) or `−stop_loss_percent` (`−2%`), GAS sells **100%** of the exact held asset at the fresh bid with zero leftover dust and unlocks the portfolio so the next run hunts the new `#1` gainer. Otherwise it records `HOLD` with live net PnL metadata.
 
 ---
 
 ## Supabase contract
 
 - Tables: `public.ai_paper_trader_sessions` and `public.ai_paper_trader_runs` (see [supabase/schema.sql](supabase/schema.sql)).
-- [supabase/migrations/20261229121849_dynamic_trading.sql](supabase/migrations/20261229121849_dynamic_trading.sql) is the historical one-time migration from the original BTC-only schema; it has already been applied and refuses to run on non-empty tables.
+- Migrations in `supabase/migrations/`:
+  - [20261229121849_dynamic_trading.sql](supabase/migrations/20261229121849_dynamic_trading.sql) — historical BTC-to-dynamic-pair migration.
+  - [20261230070000_deterministic_exits.sql](supabase/migrations/20261230070000_deterministic_exits.sql) — adds `buy_fee_rate`, `sell_fee_rate`, `take_profit_percent`, `stop_loss_percent`, widens sizing/exit rules, and starts a fresh 1,000 USDT session.
 - The public `anon` role needs `SELECT` only (via grants and RLS)—never `INSERT`, `UPDATE`, or `DELETE`.
 - Enable both tables in the `supabase_realtime` publication for live updates. The frontend also polls every 30 seconds and refreshes on tab visibility/online events.
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { ChevronDown, Code2, X } from 'lucide-react'
-import { amount, apiCost, baseAsset, candleStatus, dateTime, decimalText, hasExit, modelInputs, money, number, reasonLabels, runTime, unitPrice } from '../lib/portfolio'
+import { amount, apiCost, baseAsset, candleStatus, dateTime, decimalText, hasExit, isHoldingRun, modelInputs, money, number, percent, positionInfo, reasonLabels, runTime, unitPrice } from '../lib/portfolio'
 import { Ranking } from './Market'
 import { Badge } from './Panels'
 
@@ -25,14 +25,37 @@ function Rotation({ run }) {
   </section>
 }
 
+function PositionSummary({ run }) {
+  if (!isHoldingRun(run)) return null
+  const info = positionInfo(run)
+  const triggerLabel = info.exitTrigger === 'take_profit'
+    ? 'Take profit (+TP)' : info.exitTrigger === 'stop_loss' ? 'Stop loss (−SL)' : 'Holding (within targets)'
+  const tp = info.takeProfitPercent === null ? '—' : `+${amount(info.takeProfitPercent * 100, 2).replace(/\.?0+$/, '')}%`
+  const sl = info.stopLossPercent === null ? '—' : `−${amount(info.stopLossPercent * 100, 2).replace(/\.?0+$/, '')}%`
+  return <section className="rotation-detail">
+    <h3>Position monitor · {triggerLabel}</h3>
+    <p>Deterministic net PnL check against the opening buy cost, including buy and sell fees. Gemini was skipped on this candle.</p>
+    <dl className="detail-grid">
+      <div><dt>Entry price</dt><dd>{unitPrice(info.entryPrice)}</dd></div>
+      <div><dt>Entry cost · USDT</dt><dd>{money(info.entryUsdt)}</dd></div>
+      <div><dt>Net PnL · USDT</dt><dd className={info.netPnlUsdt !== null ? (info.netPnlUsdt >= 0 ? 'positive' : 'negative') : ''}>{info.netPnlUsdt === null ? '—' : `${info.netPnlUsdt > 0 ? '+' : ''}${money(info.netPnlUsdt)}`}</dd></div>
+      <div><dt>Net PnL · %</dt><dd className={info.netPnlPercent !== null ? (info.netPnlPercent >= 0 ? 'positive' : 'negative') : ''}>{percent(info.netPnlPercent)}</dd></div>
+      <div><dt>Exit targets (net)</dt><dd>{tp} / {sl}</dd></div>
+      <div><dt>Opened at</dt><dd>{info.entryAt ? `${dateTime(info.entryAt)} UTC` : '—'}</dd></div>
+    </dl>
+  </section>
+}
+
 export default function RunDetails({ run, onClose }) {
   const ref = useRef(null)
   const asset = baseAsset(run.symbol)
   const inputs = modelInputs(run)
+  const holdingRun = isHoldingRun(run)
   useEffect(() => { if (!ref.current.open) ref.current.showModal() }, [])
   return <dialog ref={ref} className="run-dialog" aria-label="Decision details" onClose={onClose} onClick={event => { if (event.target === event.currentTarget) ref.current.close() }}><div className="dialog-content"><div className="dialog-heading"><div><span className="eyebrow">{asset} / USDT · DECISION RECORD</span><h2>{dateTime(runTime(run))} <span>UTC</span></h2></div><button className="icon-button" aria-label="Close decision details" onClick={() => ref.current.close()}><X size={20} /></button></div>
-    <div className="detail-status"><Badge action={run.action} /><span>{run.model_id || 'Model unavailable'}</span></div>
+    <div className="detail-status"><Badge action={run.action} /><span>{holdingRun ? 'Deterministic TP/SL (Gemini skipped)' : run.model_id || 'Model unavailable'}</span></div>
     <Ranking run={run} />
+    <PositionSummary run={run} />
     <Rotation run={run} />
     {(run.skip_reason || run.error_code) && <div className="notice">{reasonLabels[run.skip_reason || run.error_code] || run.skip_reason || run.error_code}</div>}
     <dl className="detail-grid">{[

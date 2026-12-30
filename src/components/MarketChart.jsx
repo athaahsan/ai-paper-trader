@@ -5,7 +5,7 @@ import { useCandles } from '../hooks/useCandles'
 import { intervals, pairEvents } from '../lib/candles'
 import { indicatorSeries } from '../lib/indicators'
 import { colors, makePlot } from '../lib/marketPlot'
-import { baseAsset, dateTime, decimalText, reasonLabels, unitPrice } from '../lib/portfolio'
+import { baseAsset, dateTime, decimalText, percent, reasonLabels, unitPrice } from '../lib/portfolio'
 import './MarketChart.css'
 
 const toggles = {
@@ -21,9 +21,12 @@ const eventLabels = { BUY: 'Buy', SELL: 'Sell', EXIT: 'Forced sale', HOLD: 'Hold
 
 function MarkerDetails({ items, asset }) {
   return items.map((event, i) => <div className="marker-info" key={i}>
-    <strong style={{ color: colors[event.action] }}>{eventLabels[event.action]} · {asset}</strong>
+    <strong style={{ color: colors[event.action] }}>
+      {event.exitTrigger === 'take_profit' ? 'Take profit' : event.exitTrigger === 'stop_loss' ? 'Stop loss' : eventLabels[event.action]} · {asset}
+    </strong>
     <span>{dateTime(event.at)}:{new Date(event.at).toISOString().slice(17, 19)} UTC</span>
     {event.quantity != null && <span>{decimalText(event.quantity)} {asset} @ {unitPrice(event.price)}</span>}
+    {event.netPnlPercent != null && <span>Net PnL {percent(event.netPnlPercent)}</span>}
     {event.next && <span>Switched to {baseAsset(event.next)} · rule-based exit</span>}
     {event.confidence != null && <span>{event.signal} confidence {event.confidence.toFixed(2)}%</span>}
     {event.reason && <span>{reasonLabels[event.reason] || event.reason}</span>}

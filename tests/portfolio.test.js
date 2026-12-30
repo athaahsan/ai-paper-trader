@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  baseAsset, coinIconUrls, costTotals, decimalText, equityPoints, marketQuote, modelInputs,
-  modelName, portfolio, rankingWindow, relativeLead, switchLeadThreshold, topGainersList, tradeCount, unitPrice,
+  baseAsset, coinIconUrls, costTotals, decimalText, equityPoints, exitTrigger, feeSummary,
+  isHoldingRun, livePositionPnl, marketQuote, modelInputs, modelName, portfolio, positionInfo,
+  rankingWindow, relativeLead, switchLeadThreshold, topGainersList, tradeCount, unitPrice,
 } from '../src/lib/portfolio.js'
 
 const session = { initial_cash_usdt: '1000' }
@@ -67,6 +68,15 @@ test('ranking and timing metadata stay outside model inputs', () => {
     active_pair_rank: 4,
     active_pair_change_percent: 3.8,
     active_pair_market_cap_rank: 26,
+    position_mode: 'holding',
+    entry_usdt: '500',
+    entry_price: '500',
+    entry_at: 'time',
+    take_profit_percent: 0.02,
+    stop_loss_percent: 0.02,
+    net_pnl_usdt: '10',
+    net_pnl_percent: 2,
+    exit_trigger: 'take_profit',
     snapshot_at: 'time',
     last_candle_is_closed: false,
     candle_open_at: 'time',
@@ -78,6 +88,26 @@ test('ranking and timing metadata stay outside model inputs', () => {
   assert.equal(relativeLead({ indicators }), 0.0424)
   assert.equal(topGainersList({ indicators })[0].symbol, 'PUMPUSDT')
   assert.equal(rankingWindow({ indicators: { top_gainers_24h: [{ symbol: 'SOLUSDT' }] } }), '24h')
+})
+
+test('position helpers compute live net PnL and format asymmetric fee rates', () => {
+  const holdRun = {
+    symbol: 'ZECUSDT', action: 'HOLD', asset_after: '0.999',
+    buy_probability: null, sell_probability: null,
+    indicators: {
+      position_mode: 'holding', entry_usdt: '500', entry_price: '500',
+      net_pnl_usdt: '5', net_pnl_percent: 1, take_profit_percent: 0.02, stop_loss_percent: 0.02,
+    },
+  }
+  const sess = { buy_fee_rate: '0.001', sell_fee_rate: '0.001', take_profit_percent: '0.02', stop_loss_percent: '0.02' }
+  assert.equal(isHoldingRun(holdRun), true)
+  assert.equal(exitTrigger({ exit_trigger: 'take_profit' }), 'take_profit')
+  assert.equal(positionInfo(holdRun, sess).entryPrice, 500)
+  const live = livePositionPnl(holdRun, sess, { symbol: 'ZECUSDT', price: 512 })
+  assert.equal(live.live, true)
+  assert.ok(Math.abs(live.netPnlPercent - 2.1953) < 0.001)
+  assert.equal(feeSummary(sess), '0.10%')
+  assert.equal(feeSummary({ buy_fee_rate: '0.002222', sell_fee_rate: '0.004322' }), 'Buy 0.222% / Sell 0.432%')
 })
 
 test('preserve small prices, signed indicators and numeric asset prefixes', () => {

@@ -1,4 +1,4 @@
--- Current table definitions for reference. The one-time migration has already been applied.
+-- Current table definitions for reference. See supabase/migrations/ for applied migrations.
 
 -- 1. Session settings
 create table public.ai_paper_trader_sessions (
@@ -8,10 +8,14 @@ create table public.ai_paper_trader_sessions (
   timeframe text not null default '5m'::text,
   initial_cash_usdt numeric not null default 1000,
   probability_threshold numeric not null default 0.67,
-  min_trade_fraction numeric not null default 0.05,
-  max_trade_fraction numeric not null default 0.10,
+  min_trade_fraction numeric not null default 0.25,
+  max_trade_fraction numeric not null default 0.50,
   minimum_trade_usdt numeric not null default 5,
   fee_rate numeric not null default 0.001,
+  buy_fee_rate numeric not null default 0.001,
+  sell_fee_rate numeric not null default 0.001,
+  take_profit_percent numeric not null default 0.02,
+  stop_loss_percent numeric not null default 0.02,
   constraint ai_paper_trader_sessions_pkey primary key (id),
   constraint ai_paper_trader_sessions_initial_cash_usdt_check check (
     (
@@ -19,17 +23,20 @@ create table public.ai_paper_trader_sessions (
       and (initial_cash_usdt < 'Infinity'::numeric)
     )
   ),
-  constraint ai_paper_trader_sessions_max_trade_fraction_check check (
-    (
-      (max_trade_fraction >= 0.10)
-      and (max_trade_fraction <= 0.20)
-    )
-  ),
   constraint ai_paper_trader_sessions_min_trade_fraction_check check (
     (
-      (min_trade_fraction >= 0.05)
-      and (min_trade_fraction <= 0.10)
+      (min_trade_fraction > (0)::numeric)
+      and (min_trade_fraction <= (1)::numeric)
     )
+  ),
+  constraint ai_paper_trader_sessions_max_trade_fraction_check check (
+    (
+      (max_trade_fraction > (0)::numeric)
+      and (max_trade_fraction <= (1)::numeric)
+    )
+  ),
+  constraint ai_paper_trader_sessions_trade_fraction_range_check check (
+    (min_trade_fraction <= max_trade_fraction)
   ),
   constraint ai_paper_trader_sessions_minimum_trade_usdt_check check ((minimum_trade_usdt = (5)::numeric)),
   constraint ai_paper_trader_sessions_name_check check (
@@ -44,7 +51,36 @@ create table public.ai_paper_trader_sessions (
     )
   ),
   constraint ai_paper_trader_sessions_probability_threshold_check check ((probability_threshold = 0.67)),
-  constraint ai_paper_trader_sessions_fee_rate_check check ((fee_rate = 0.001)),
+  constraint ai_paper_trader_sessions_fee_rate_check check (
+    (
+      (fee_rate >= (0)::numeric)
+      and (fee_rate < 0.1)
+    )
+  ),
+  constraint ai_paper_trader_sessions_buy_fee_rate_check check (
+    (
+      (buy_fee_rate >= (0)::numeric)
+      and (buy_fee_rate < 0.1)
+    )
+  ),
+  constraint ai_paper_trader_sessions_sell_fee_rate_check check (
+    (
+      (sell_fee_rate >= (0)::numeric)
+      and (sell_fee_rate < 0.1)
+    )
+  ),
+  constraint ai_paper_trader_sessions_take_profit_percent_check check (
+    (
+      (take_profit_percent > (0)::numeric)
+      and (take_profit_percent <= (1)::numeric)
+    )
+  ),
+  constraint ai_paper_trader_sessions_stop_loss_percent_check check (
+    (
+      (stop_loss_percent > (0)::numeric)
+      and (stop_loss_percent <= (1)::numeric)
+    )
+  ),
   constraint ai_paper_trader_sessions_timeframe_check check (
     (timeframe = any (array['5m'::text, '15m'::text]))
   )
@@ -133,24 +169,34 @@ create table public.ai_paper_trader_runs (
       or (
         (action <> 'ERROR'::text)
         and (error_code is null)
-        and (buy_probability is not null)
-        and (sell_probability is not null)
-        and (
-          abs(
-            (
-              (buy_probability + sell_probability) - (1)::numeric
-            )
-          ) <= 0.000001
-        )
-        and (
-          selected_signal = case
-            when (buy_probability >= sell_probability) then 'BUY'::text
-            else 'SELL'::text
-          end
-        )
         and (market is not null)
         and (mark_price is not null)
         and (quote_observed_at is not null)
+        and (
+          (
+            (buy_probability is not null)
+            and (sell_probability is not null)
+            and (
+              abs(
+                (
+                  (buy_probability + sell_probability) - (1)::numeric
+                )
+              ) <= 0.000001
+            )
+            and (
+              selected_signal = case
+                when (buy_probability >= sell_probability) then 'BUY'::text
+                else 'SELL'::text
+              end
+            )
+          )
+          or (
+            (action = any (array['HOLD'::text, 'SELL'::text]))
+            and (buy_probability is null)
+            and (sell_probability is null)
+            and (selected_signal is null)
+          )
+        )
       )
     )
   ),
@@ -158,30 +204,37 @@ create table public.ai_paper_trader_runs (
     (
       (
         (action = 'HOLD'::text)
-        and (
-          GREATEST(buy_probability, sell_probability) < 0.67
-        )
         and (trade_fraction is null)
+        and (skip_reason is null)
+        and (
+          (buy_probability is null)
+          or (GREATEST(buy_probability, sell_probability) < 0.67)
+        )
+      )
+      or (
+        (action = 'BUY'::text)
+        and (selected_signal = 'BUY'::text)
+        and (GREATEST(buy_probability, sell_probability) >= 0.67)
+        and (trade_fraction is not null)
         and (skip_reason is null)
       )
       or (
-        (
-          action = any (array['BUY'::text, 'SELL'::text, 'SKIP'::text])
-        )
-        and (
-          GREATEST(buy_probability, sell_probability) >= 0.67
-        )
+        (action = 'SELL'::text)
         and (trade_fraction is not null)
+        and (skip_reason is null)
         and (
-          (
-            (action = 'SKIP'::text)
-            and (skip_reason is not null)
-          )
+          (selected_signal is null)
           or (
-            (action = any (array['BUY'::text, 'SELL'::text]))
-            and (skip_reason is null)
+            (selected_signal = 'SELL'::text)
+            and (GREATEST(buy_probability, sell_probability) >= 0.67)
           )
         )
+      )
+      or (
+        (action = 'SKIP'::text)
+        and (skip_reason is not null)
+        and (GREATEST(buy_probability, sell_probability) >= 0.67)
+        and (trade_fraction is not null)
       )
       or (
         (action = 'ERROR'::text)
@@ -207,20 +260,25 @@ create table public.ai_paper_trader_runs (
       and (fee_amount < 'Infinity'::numeric)
     )
   ),
-  constraint ai_paper_trader_runs_fee_rate_check check ((fee_rate = 0.001)),
+  constraint ai_paper_trader_runs_fee_rate_check check (
+    (
+      (fee_rate >= (0)::numeric)
+      and (fee_rate < 0.1)
+    )
+  ),
   constraint ai_paper_trader_runs_fill_check check (
     (
       (
         (
           (action = any (array['BUY'::text, 'SELL'::text]))
-          and (selected_signal = action)
+          and ((selected_signal is null) or (selected_signal = action))
           and (
             notional_usdt = trunc((fill_price * quantity_asset), 24)
           )
-          and (notional_usdt >= (5)::numeric)
           and (
             (
               (action = 'BUY'::text)
+              and (notional_usdt >= (5)::numeric)
               and (fee_asset = "left" (symbol, '-4'::integer))
               and (
                 fee_amount = trunc((quantity_asset * fee_rate), 24)
@@ -232,6 +290,7 @@ create table public.ai_paper_trader_runs (
             )
             or (
               (action = 'SELL'::text)
+              and (notional_usdt > (0)::numeric)
               and (fee_asset = 'USDT'::text)
               and (
                 fee_amount = trunc((notional_usdt * fee_rate), 24)
@@ -360,7 +419,10 @@ create table public.ai_paper_trader_runs (
                 )
               )
               and (
-                ((rotation ->> 'fee_rate'::text))::numeric = 0.001
+                ((rotation ->> 'fee_rate'::text))::numeric >= (0)::numeric
+              )
+              and (
+                ((rotation ->> 'fee_rate'::text))::numeric < 0.1
               )
               and (
                 ((rotation ->> 'fee_usdt'::text))::numeric = trunc(
@@ -410,8 +472,8 @@ create table public.ai_paper_trader_runs (
   ),
   constraint ai_paper_trader_runs_trade_fraction_check check (
     (
-      (trade_fraction >= 0.05)
-      and (trade_fraction <= 0.20)
+      (trade_fraction > (0)::numeric)
+      and (trade_fraction <= (1)::numeric)
     )
   ),
   constraint ai_paper_trader_runs_asset_after_check check (

@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { supabase, SESSION_TABLE, RUN_TABLE, configurationError } from '../lib/supabase'
 import { costTotals } from '../lib/portfolio'
 
-const sessionFields = 'id,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,fee_rate'
+const sessionFields = 'id,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,fee_rate,buy_fee_rate,sell_fee_rate,take_profit_percent,stop_loss_percent'
 const runFields = 'id,session_id,symbol,rotation,candle_close_at,recorded_at,model_id,indicators,buy_probability,sell_probability,selected_signal,action,market,mark_price,quote_observed_at,cash_before,asset_before,cash_after,asset_after,trade_fraction,skip_reason,error_code,fill_price,quantity_asset,notional_usdt,fee_rate,fee_asset,fee_amount,fee_equivalent_usdt,openrouter_cost_usd'
-const ledgerFields = 'id,candle_close_at,recorded_at,quote_observed_at,symbol,rotation,action,selected_signal,buy_probability,sell_probability,fill_price,quantity_asset,skip_reason,fee_equivalent_usdt,openrouter_cost_usd'
+const ledgerFields = 'id,candle_close_at,recorded_at,quote_observed_at,symbol,rotation,action,selected_signal,buy_probability,sell_probability,fill_price,quantity_asset,skip_reason,fee_equivalent_usdt,openrouter_cost_usd,exit_trigger:indicators->>exit_trigger,net_pnl_percent:indicators->>net_pnl_percent'
 const initial = { session: null, latest: null, lastMark: null, runs: [], costs: null, totalInRange: 0, syncedAt: null, loading: true, error: null }
 
 function checked(result) {

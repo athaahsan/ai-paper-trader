@@ -1,4 +1,4 @@
-import { hasExit, number, runTime } from './portfolio.js'
+import { exitTrigger, hasExit, number, runTime } from './portfolio.js'
 
 export const intervals = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }
 
@@ -38,8 +38,12 @@ export function pairEvents(rows, symbol, interval, options) {
     if (row.symbol !== symbol || !['BUY', 'SELL', 'HOLD', 'SKIP'].includes(row.action)) continue
     if (row.action === 'HOLD' && !options.hold || row.action === 'SKIP' && !options.skip) continue
     const probability = number(row.selected_signal === 'BUY' ? row.buy_probability : row.sell_probability)
-    add({ action: row.action, at: runTime(row), price: row.fill_price, quantity: row.quantity_asset,
-      signal: row.selected_signal, confidence: probability === null ? null : probability * 100, reason: row.skip_reason })
+    add({
+      action: row.action, at: runTime(row), price: row.fill_price, quantity: row.quantity_asset,
+      signal: row.selected_signal, confidence: probability === null ? null : probability * 100,
+      reason: row.skip_reason, exitTrigger: exitTrigger(row),
+      netPnlPercent: number(row.net_pnl_percent ?? row.indicators?.net_pnl_percent),
+    })
   }
   return events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
 }

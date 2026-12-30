@@ -4,7 +4,6 @@
 const CONFIG = {
   TIMEFRAME: '5m',
   RANK_WINDOW: '8h',
-  SWITCH_LEAD_THRESHOLD: 0.05, // Switch when #1 leads the active pair by at least 5% relative gain.
   CAP_CACHE_MS: 60 * 60 * 1000,
   MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
   BINANCE_URL: 'https://data-api.binance.vision',
@@ -25,6 +24,8 @@ function runPaperTrader() {
   let answer = null;
   let symbol = null;
   let rotation = null;
+  let holding = false;
+  let fallbackModelId = CONFIG.MODEL;
   try {
     const props = readSecrets();
     session = currentSession(props);
@@ -33,6 +34,7 @@ function runPaperTrader() {
       throw new Error('GAS timeframe differs from the current Supabase session');
     }
     const latest = latestRun(props, session.id);
+    if (latest && latest.model_id) fallbackModelId = latest.model_id;
     balances = latest
       ? { cash: decimal(latest.cash_after), asset: decimal(latest.asset_after) }
       : { cash: decimal(session.initial_cash_usdt), asset: ZERO };
@@ -44,12 +46,58 @@ function runPaperTrader() {
       console.log('Already recorded this candle. Next interval starts ' + latest.candle_close_at);
       return;
     }
-    // A HOLD or a zero balance does not reset the active pair.
+
+    // Holding branch: lock the active pair, skip ranking and Gemini, check deterministic TP/SL.
+    if (balances.asset > ZERO) {
+      holding = true;
+      symbol = latest.symbol;
+      const entry = latestBuyRun(props, session.id, symbol);
+      if (!entry) throw new Error('No opening BUY run found for held position ' + symbol);
+      let bar;
+      try {
+        bar = latestCandleTime(symbol);
+        candleCloseAt = new Date(bar.closeTime + 1).toISOString();
+        indicators = {
+          snapshot_at: new Date(bar.observedAt).toISOString(),
+          candle_open_at: new Date(bar.openTime).toISOString(),
+          last_candle_is_closed: bar.closeTime + 1 <= bar.observedAt,
+        };
+      } catch (error) {
+        throw new Error('Could not load the latest Binance candle: ' + error.message);
+      }
+      if (latest && Date.parse(latest.candle_close_at) >= Date.parse(candleCloseAt)) return;
+
+      let quote;
+      try {
+        quote = freshQuote(symbol);
+      } catch (error) {
+        throw stageError('market_data_failed', error);
+      }
+      const active = currentSession(props);
+      if (!active || active.id !== session.id) return;
+
+      const result = evaluatePosition(
+        session, symbol, candleCloseAt, indicators, balances, entry, quote, fallbackModelId
+      );
+      insertRun(props, result);
+      console.log(`${candleCloseAt} ${symbol} ${result.action}` +
+        (result.indicators.exit_trigger ? ` (${result.indicators.exit_trigger})` : ' (holding)'));
+      return;
+    }
+
+    // Flat branch: always inspect the current #1 gainer and ask Gemini for a BUY entry.
     const symbolInfo = new Map();
     const ranked = rankGainers(props.coinGeckoKey, symbolInfo);
     const leaders = ranked.slice(0, 3);
-    const selection = selectActivePair(ranked, latest ? latest.symbol : null, CONFIG.SWITCH_LEAD_THRESHOLD);
-    symbol = selection.symbol;
+    symbol = ranked[0].symbol;
+    if (latest && symbol !== latest.symbol) {
+      rotation = {
+        from_symbol: latest.symbol,
+        cash_before: formatDecimal(balances.cash),
+        quantity: '0',
+        cash_after: formatDecimal(balances.cash),
+      };
+    }
 
     let snapshot;
     try {
@@ -60,11 +108,9 @@ function runPaperTrader() {
       indicators = {
         top_gainers: leaders,
         top_gainers_window: CONFIG.RANK_WINDOW,
-        switch_lead_threshold: CONFIG.SWITCH_LEAD_THRESHOLD,
-        leader_relative_lead: selection.relativeLead,
-        active_pair_rank: selection.activeRank,
-        active_pair_change_percent: selection.activeChangePercent,
-        active_pair_market_cap_rank: selection.activeMarketCapRank,
+        position_mode: 'flat',
+        take_profit_percent: Number(session.take_profit_percent),
+        stop_loss_percent: Number(session.stop_loss_percent),
         snapshot_at: new Date(snapshot.observedAt).toISOString(),
         candle_open_at: new Date(last.openTime).toISOString(),
         last_candle_is_closed: last.closeTime + 1 <= snapshot.observedAt,
@@ -74,19 +120,6 @@ function runPaperTrader() {
       throw new Error('Could not load the latest Binance candle: ' + error.message);
     }
     if (latest && Date.parse(latest.candle_close_at) >= Date.parse(candleCloseAt)) return;
-
-    // Keep the exit and the new pair's decision in one atomic run. The ordinary
-    // before/after columns refer to the new pair, starting AFTER the exit.
-    if (latest && symbol !== latest.symbol) {
-      try {
-        rotation = rotateOut(latest.symbol, balances, session.fee_rate, symbolInfo.get(latest.symbol));
-        balances = { cash: decimal(rotation.cash_after), asset: ZERO };
-      } catch (error) {
-        // Never relabel the old position if its exit could not be priced.
-        symbol = latest.symbol;
-        throw stageError('market_data_failed', error);
-      }
-    }
 
     let modelIndicators;
     try {
@@ -129,9 +162,9 @@ function runPaperTrader() {
           symbol: symbol,
           rotation: rotation,
           candle_close_at: candleCloseAt,
-          model_id: answer ? answer.model : error.modelId || CONFIG.MODEL,
-          openrouter_cost_usd: answer ? answer.cost :
-            (error.openrouterCostUsd === undefined ? null : error.openrouterCostUsd),
+          model_id: answer ? answer.model : error.modelId || fallbackModelId,
+          openrouter_cost_usd: holding ? 0 : (answer ? answer.cost :
+            (error.openrouterCostUsd === undefined ? null : error.openrouterCostUsd)),
           indicators: indicators,
           action: 'ERROR',
           error_code: error.code,
@@ -219,7 +252,8 @@ function supabaseRequest(props, table, query, method, body) {
 function currentSession(props) {
   const select = 'id,timeframe,initial_cash_usdt::text,' +
     'probability_threshold::text,min_trade_fraction::text,max_trade_fraction::text,' +
-    'minimum_trade_usdt::text,fee_rate::text';
+    'minimum_trade_usdt::text,fee_rate::text,buy_fee_rate::text,sell_fee_rate::text,' +
+    'take_profit_percent::text,stop_loss_percent::text';
   const rows = supabaseRequest(props, 'ai_paper_trader_sessions',
     `?select=${encodeURIComponent(select)}&order=started_at.desc,id.desc&limit=1`);
   return rows[0] || null;
@@ -227,7 +261,15 @@ function currentSession(props) {
 
 function latestRun(props, sessionId) {
   const rows = supabaseRequest(props, 'ai_paper_trader_runs',
-    `?select=candle_close_at,symbol,cash_after::text,asset_after::text&session_id=eq.${sessionId}` +
+    `?select=candle_close_at,symbol,model_id,cash_after::text,asset_after::text&session_id=eq.${sessionId}` +
+    '&order=candle_close_at.desc&limit=1');
+  return rows[0] || null;
+}
+
+function latestBuyRun(props, sessionId, symbol) {
+  const rows = supabaseRequest(props, 'ai_paper_trader_runs',
+    `?select=notional_usdt::text,fill_price::text,candle_close_at,quote_observed_at` +
+    `&session_id=eq.${sessionId}&symbol=eq.${encodeURIComponent(symbol)}&action=eq.BUY` +
     '&order=candle_close_at.desc&limit=1');
   return rows[0] || null;
 }
@@ -362,78 +404,113 @@ function topGainers(coinGeckoKey, symbolMap) {
   return rankGainers(coinGeckoKey, symbolMap).slice(0, 3);
 }
 
-function selectActivePair(ranked, latestSymbol, threshold) {
-  if (!Array.isArray(ranked) || !ranked.length) throw new Error('No ranked pairs available');
-  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0) {
-    throw new Error('Invalid switch lead threshold: ' + threshold);
+function latestCandleTime(symbol) {
+  const interval = candleIntervalMs(CONFIG.TIMEFRAME);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
+      `&interval=${CONFIG.TIMEFRAME}&limit=1`);
+    const observedAt = Date.now();
+    if (!Array.isArray(raw) || !raw.length) throw new Error('Binance klines were empty');
+    const expectedOpen = Math.floor(observedAt / interval) * interval;
+    const k = raw[raw.length - 1];
+    const openTime = Number(k[0]), closeTime = Number(k[6]);
+    if (Number.isFinite(openTime) && Number.isFinite(closeTime) &&
+        openTime === expectedOpen && closeTime === openTime + interval - 1) {
+      return { openTime, closeTime, observedAt };
+    }
+    if (attempt < 2) Utilities.sleep(1500);
   }
-  const leader = ranked[0];
-  if (!latestSymbol) {
-    return {
-      symbol: leader.symbol,
-      activeRank: 1,
-      activeChangePercent: leader.change_percent,
-      activeMarketCapRank: leader.market_cap_rank,
-      relativeLead: 0,
-    };
+  throw new Error(`Latest ${CONFIG.TIMEFRAME} candle timestamp is unavailable`);
+}
+
+function freshQuote(instrument) {
+  const pair = encodeURIComponent(instrument);
+  const book = binanceJson(`/api/v3/ticker/bookTicker?symbol=${pair}`);
+  const last = binanceJson(`/api/v3/ticker/price?symbol=${pair}`);
+  if (book.symbol !== instrument || last.symbol !== instrument) {
+    throw new Error('Invalid or unavailable spot quote for ' + instrument);
   }
-  const currentIndex = ranked.findIndex(item => item.symbol === latestSymbol);
-  // Active pair fell out of CoinGecko top 100 or is no longer trading on Binance Spot USDT.
-  if (currentIndex < 0) {
-    return {
-      symbol: leader.symbol,
-      activeRank: 1,
-      activeChangePercent: leader.change_percent,
-      activeMarketCapRank: leader.market_cap_rank,
-      relativeLead: null,
-    };
-  }
-  const current = ranked[currentIndex];
-  if (current.symbol === leader.symbol) {
-    return {
-      symbol: current.symbol,
-      activeRank: 1,
-      activeChangePercent: current.change_percent,
-      activeMarketCapRank: current.market_cap_rank,
-      relativeLead: 0,
-    };
-  }
-  const leaderFactor = 1 + leader.change_percent / 100;
-  const currentFactor = 1 + current.change_percent / 100;
-  const lead = currentFactor <= 0 ? Infinity : leaderFactor / currentFactor - 1;
-  const switched = lead + 1e-12 >= threshold;
-  const chosen = switched ? leader : current;
+  const bid = decimal(book.bidPrice), ask = decimal(book.askPrice);
+  const mark = decimal(last.price);
+  if (bid <= ZERO || ask < bid || mark <= ZERO) throw new Error('Bad Binance price');
   return {
-    symbol: chosen.symbol,
-    activeRank: switched ? 1 : currentIndex + 1,
-    activeChangePercent: chosen.change_percent,
-    activeMarketCapRank: chosen.market_cap_rank,
-    relativeLead: Number.isFinite(lead) ? r4(lead) : null,
+    baseAsset: instrument.slice(0, -4),
+    bid, ask, mark,
+    observedAt: new Date().toISOString(),
   };
 }
 
-function rotateOut(symbol, balances, feeRate, symbolInfo) {
-  const exit = {
-    from_symbol: symbol,
-    cash_before: formatDecimal(balances.cash),
-    quantity: formatDecimal(balances.asset),
-    cash_after: formatDecimal(balances.cash),
-  };
-  if (balances.asset === ZERO) return exit;
-  // Paper-only full liquidation includes fractional dust left by buy fees.
-  // Only this mandatory exit bypasses normal sizing and order filters.
-  const market = freshMarket(symbol, symbolInfo);
-  const proceeds = market.bid * balances.asset / SCALE;
-  if (proceeds <= ZERO) throw new Error('Invalid liquidation value for ' + symbol);
-  const fee = proceeds * decimal(feeRate) / SCALE;
-  return Object.assign(exit, {
-    fill_price: formatDecimal(market.bid),
-    quote_observed_at: market.observedAt,
-    notional_usdt: formatDecimal(proceeds),
-    fee_rate: feeRate,
-    fee_usdt: formatDecimal(fee),
-    cash_after: formatDecimal(balances.cash + proceeds - fee),
+function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, market, modelId) {
+  const sellFeeRateStr = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
+    ? session.sell_fee_rate : session.fee_rate;
+  const sellFeeRate = decimal(sellFeeRateStr);
+  const entryUsdt = decimal(entry.notional_usdt);
+  const entryPrice = decimal(entry.fill_price);
+  if (entryUsdt <= ZERO) throw new Error('Invalid entry cost for held position');
+  const grossProceeds = market.bid * balances.asset / SCALE;
+  if (grossProceeds <= ZERO) throw new Error('Invalid exit value for ' + symbol);
+  const exitFee = grossProceeds * sellFeeRate / SCALE;
+  const netProceeds = grossProceeds - exitFee;
+  const netPnlUsdt = netProceeds - entryUsdt;
+  const tpRate = decimal(session.take_profit_percent);
+  const slRate = decimal(session.stop_loss_percent);
+  const tpTargetUsdt = entryUsdt * tpRate / SCALE;
+  const slTargetUsdt = entryUsdt * slRate / SCALE;
+  let trigger = null;
+  if (netPnlUsdt >= tpTargetUsdt) trigger = 'take_profit';
+  else if (netPnlUsdt <= -slTargetUsdt) trigger = 'stop_loss';
+  const netPnlPercent = r4(Number(netPnlUsdt * BigInt(1000000) / entryUsdt) / 10000);
+
+  const meta = Object.assign({}, indicators, {
+    position_mode: 'holding',
+    entry_usdt: formatDecimal(entryUsdt),
+    entry_price: formatDecimal(entryPrice),
+    entry_at: entry.quote_observed_at || entry.candle_close_at,
+    take_profit_percent: Number(session.take_profit_percent),
+    stop_loss_percent: Number(session.stop_loss_percent),
+    net_pnl_usdt: formatSignedDecimal(netPnlUsdt),
+    net_pnl_percent: netPnlPercent,
+    exit_trigger: trigger,
   });
+
+  const row = {
+    session_id: session.id,
+    candle_close_at: candleCloseAt,
+    symbol: symbol,
+    rotation: null,
+    model_id: modelId || CONFIG.MODEL,
+    openrouter_cost_usd: 0,
+    indicators: meta,
+    buy_probability: null,
+    sell_probability: null,
+    selected_signal: null,
+    action: trigger ? 'SELL' : 'HOLD',
+    trade_fraction: trigger ? '1' : null,
+    market: {
+      bid_price: formatDecimal(market.bid),
+      ask_price: formatDecimal(market.ask),
+      mark_price: formatDecimal(market.mark),
+    },
+    mark_price: formatDecimal(market.mark),
+    quote_observed_at: market.observedAt,
+    cash_before: formatDecimal(balances.cash),
+    asset_before: formatDecimal(balances.asset),
+    cash_after: formatDecimal(balances.cash),
+    asset_after: formatDecimal(balances.asset),
+  };
+
+  if (trigger) {
+    // Paper-only full exit sells the exact held asset so buy-fee dust cannot keep the pair locked.
+    row.fill_price = formatDecimal(market.bid);
+    row.quantity_asset = formatDecimal(balances.asset);
+    row.notional_usdt = formatDecimal(grossProceeds);
+    row.fee_asset = 'USDT';
+    row.fee_rate = sellFeeRateStr;
+    row.fee_amount = formatDecimal(exitFee);
+    row.cash_after = formatDecimal(balances.cash + grossProceeds - exitFee);
+    row.asset_after = '0';
+  }
+  return row;
 }
 
 function candleIntervalMs(timeframe) {
@@ -852,23 +929,32 @@ function buildRun(session, candleCloseAt, indicators, balances, answer, market) 
     row.action = 'SKIP'; row.skip_reason = reason;
     return row;
   }
+  const buyFeeRateStr = session.buy_fee_rate !== undefined && session.buy_fee_rate !== null
+    ? session.buy_fee_rate : session.fee_rate;
+  const sellFeeRateStr = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
+    ? session.sell_fee_rate : session.fee_rate;
   row.action = answer.choice;
   row.fill_price = formatDecimal(price);
   row.quantity_asset = formatDecimal(quantity);
   row.notional_usdt = formatDecimal(notional);
-  row.fee_rate = session.fee_rate;
   if (buy) {
-    const fee = quantity * decimal(session.fee_rate) / SCALE;
+    const fee = quantity * decimal(buyFeeRateStr) / SCALE;
+    row.fee_rate = buyFeeRateStr;
     row.fee_asset = market.baseAsset; row.fee_amount = formatDecimal(fee);
     row.cash_after = formatDecimal(cash - notional);
     row.asset_after = formatDecimal(asset + quantity - fee);
   } else {
-    const fee = notional * decimal(session.fee_rate) / SCALE;
+    const fee = notional * decimal(sellFeeRateStr) / SCALE;
+    row.fee_rate = sellFeeRateStr;
     row.fee_asset = 'USDT'; row.fee_amount = formatDecimal(fee);
     row.cash_after = formatDecimal(cash + notional - fee);
     row.asset_after = formatDecimal(asset - quantity);
   }
   return row;
+}
+
+function formatSignedDecimal(value) {
+  return value < ZERO ? '-' + formatDecimal(-value) : formatDecimal(value);
 }
 
 function decimal(value) {

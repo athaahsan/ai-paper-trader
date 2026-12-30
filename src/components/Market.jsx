@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { Coins, Radar } from 'lucide-react'
+import { Coins, Lock, Radar } from 'lucide-react'
 import { Hint } from './Controls'
-import { age, baseAsset, coinIconUrls, dateTime, inputTime, number, percent, rankingWindow, relativeLead, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
+import { age, amount, baseAsset, coinIconUrls, dateTime, inputTime, isHoldingRun, number, percent, positionInfo, rankingWindow, relativeLead, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function CoinIcon({ asset, className = 'asset-icon', size = 20, bare = false }) {
   const urls = coinIconUrls(asset)
@@ -14,9 +14,28 @@ export function CoinIcon({ asset, className = 'asset-icon', size = 20, bare = fa
   </span>
 }
 
-export function Ranking({ run }) {
+export function Ranking({ run, session }) {
   const leaders = topGainersList(run)
-  if (!leaders) return null
+  if (!leaders) {
+    if (!isHoldingRun(run)) return null
+    const info = positionInfo(run, session)
+    const tp = info.takeProfitPercent === null ? '2' : amount(info.takeProfitPercent * 100, 2).replace(/\.?0+$/, '')
+    const sl = info.stopLossPercent === null ? '2' : amount(info.stopLossPercent * 100, 2).replace(/\.?0+$/, '')
+    const asset = baseAsset(run.symbol)
+    const exited = run.action === 'SELL'
+    return <section className="ranking ranking-locked" aria-label="Position lock status">
+      <div className="locked-label"><Lock size={14} /><div>
+        <strong>{exited ? `Position closed · ${info.exitTrigger === 'take_profit' ? 'Take profit' : 'Stop loss'}` : 'Position locked · Rotation paused'}</strong>
+        <small>{exited
+          ? `Sold 100% of ${asset} · next run checks the #1 gainer`
+          : `Holding ${asset} until +${tp}% TP or −${sl}% SL (net PnL)`}</small>
+      </div></div>
+      {info.entryPrice !== null && <div className="locked-meta">
+        <span>Entry <strong>{unitPrice(info.entryPrice)}</strong></span>
+        {info.netPnlPercent !== null && <span>Net PnL <strong className={info.netPnlPercent >= 0 ? 'positive' : 'negative'}>{percent(info.netPnlPercent)}</strong></span>}
+      </div>}
+    </section>
+  }
   const windowLabel = rankingWindow(run) || '8h'
   const threshold = switchLeadThreshold(run)
   const lead = relativeLead(run)
@@ -84,6 +103,6 @@ export default function Market({ run, session, quote, fresh, now }) {
         </div>
       </div>
     </div>
-    <Ranking run={run} />
+    <Ranking run={run} session={session} />
   </div>
 }

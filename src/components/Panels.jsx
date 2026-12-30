@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
 import { CoinIcon } from './Market'
-import { age, amount, baseAsset, dateTime, decimalText, hasExit, isRunStale, money, number, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
+import { age, amount, baseAsset, dateTime, decimalText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, number, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function Badge({ action }) { return <span className={`badge ${String(action || 'waiting').toLowerCase()}`}>{action || 'WAITING'}</span> }
 export function Empty({ title, children, icon: Icon = Activity }) { return <div className="empty"><Icon size={30} strokeWidth={1.2} /><h3>{title}</h3><p>{children}</p></div> }
@@ -10,18 +10,72 @@ export function Stat({ label, value, detail, icon: Icon, tone = '', suffix }) {
   return <div className="stat"><div className="stat-label">{label}<Icon size={16} /></div><div className={`stat-value ${tone}`}>{value}{suffix && <span>{suffix}</span>}</div><div className="stat-detail">{detail}</div></div>
 }
 
-export function Decision({ run, session, now, onDetails }) {
+export function Decision({ run, session, quote, now, onDetails }) {
+  const old = isRunStale(run, session, now)
+  const asset = baseAsset(run?.symbol)
+  if (isHoldingRun(run)) {
+    const info = run.action === 'HOLD' ? livePositionPnl(run, session, quote) : positionInfo(run, session)
+    const tpPct = (info.takeProfitPercent ?? 0.02) * 100
+    const slPct = (info.stopLossPercent ?? 0.02) * 100
+    const tpLabel = amount(tpPct, 2).replace(/\.?0+$/, '')
+    const slLabel = amount(slPct, 2).replace(/\.?0+$/, '')
+    const pnl = info.netPnlPercent
+    const span = tpPct + slPct
+    const zeroPos = span > 0 ? (slPct / span) * 100 : 50
+    const clamped = pnl === null || span <= 0 ? zeroPos : Math.max(0, Math.min(100, ((pnl + slPct) / span) * 100))
+    const fillLeft = Math.min(zeroPos, clamped)
+    const fillWidth = Math.abs(clamped - zeroPos)
+    const trigger = info.exitTrigger
+    const word = trigger === 'take_profit' ? 'TAKE PROFIT' : trigger === 'stop_loss' ? 'STOP LOSS' : 'HOLDING'
+    const wordClass = trigger === 'take_profit' ? 'buy' : trigger === 'stop_loss' ? 'sell' : ''
+    const pnlClass = pnl === null ? '' : pnl >= 0 ? 'positive' : 'negative'
+    const text = trigger === 'take_profit'
+      ? `Take profit reached. Sold 100% of ${asset} holdings at ${percent(pnl)} net.`
+      : trigger === 'stop_loss'
+        ? `Stop loss reached. Sold 100% of ${asset} holdings at ${percent(pnl)} net.`
+        : `Pair locked while holding. Auto-sells 100% at +${tpLabel}% TP or −${slLabel}% SL (net).`
+    return <section className="panel decision-panel">
+      <div className="panel-heading"><h2><Zap size={17} /> Latest decision</h2><span className={`tiny-dot ${old || !run ? 'muted-dot' : ''}`} /></div>
+      <div className="decision-main">
+        <div>
+          <span className="eyebrow">{trigger ? 'RULE EXIT' : 'POSITION MONITOR'} · {asset}</span>
+          <div className={`decision-word ${wordClass}`}>
+            {word}
+            {trigger === 'take_profit' ? <ArrowUpRight size={26} /> : trigger === 'stop_loss' ? <ArrowDownLeft size={26} /> : null}
+          </div>
+        </div>
+        <div className={`decision-confidence ${pnlClass}`}>
+          {pnl === null ? '—' : percent(pnl)}
+          <span>{info.live ? 'live net PnL' : 'net PnL'}</span>
+        </div>
+      </div>
+      <div className="confidence-bars">
+        <div className="confidence-row">
+          <div><span className="negative">SL −{slLabel}%</span><span className="muted">Entry {unitPrice(info.entryPrice)}</span><span className="positive">TP +{tpLabel}%</span></div>
+          <div className="confidence-track pnl-track">
+            <span className={pnl !== null && pnl < 0 ? 'sell' : 'buy'} style={{ left: `${fillLeft}%`, width: `${fillWidth}%` }} />
+            <i style={{ left: `${zeroPos}%` }} />
+          </div>
+        </div>
+      </div>
+      <div className="threshold-note">
+        <span className="threshold-mark" />
+        {info.entryUsdt !== null ? `Position cost ${money(info.entryUsdt)} · Gemini skipped while holding` : 'Deterministic exit monitor · Gemini skipped'}
+      </div>
+      <div className="decision-result"><div><span className="muted">Outcome</span><Badge action={run?.action} /></div><p>{text}</p></div>
+      <button className="decision-footer" onClick={() => run && onDetails(run)} disabled={!run}><span><Clock3 size={13} />{age(runTime(run), now)}{old ? ' · Awaiting update' : ''}</span><ArrowRight size={15} /></button>
+    </section>
+  }
   const buy = number(run?.buy_probability), sell = number(run?.sell_probability)
   const threshold = number(session?.probability_threshold)
   const winning = buy !== null && sell !== null ? Math.max(buy, sell) : null
-  const old = isRunStale(run, session, now)
-  const text = !run ? 'Waiting for the first decision.' : run.action === 'ERROR' ? reasonLabels[run.error_code] || 'This run could not complete.' : run.action === 'SKIP' ? reasonLabels[run.skip_reason] || 'Trade skipped by execution rules.' : run.action === 'HOLD' ? 'Neither signal reached the confidence threshold.' : `${amount(number(run.trade_fraction) * 100, 1)}% of ${run.action === 'BUY' ? 'available cash' : `${baseAsset(run.symbol)} holdings`} allocated.`
+  const text = !run ? 'Waiting for the first decision.' : run.action === 'ERROR' ? reasonLabels[run.error_code] || 'This run could not complete.' : run.action === 'SKIP' ? reasonLabels[run.skip_reason] || 'Trade skipped by execution rules.' : run.action === 'HOLD' ? 'Neither signal reached the confidence threshold.' : `${amount(number(run.trade_fraction) * 100, 1)}% of ${run.action === 'BUY' ? 'available cash' : `${asset} holdings`} allocated.`
   return <section className="panel decision-panel">
     <div className="panel-heading"><h2><Zap size={17} /> Latest decision</h2><span className={`tiny-dot ${old || !run ? 'muted-dot' : ''}`} /></div>
-    <div className="decision-main"><div><span className="eyebrow">MODEL SIGNAL{run && ` · ${baseAsset(run.symbol)}`}</span><div className={`decision-word ${String(run?.selected_signal || '').toLowerCase()}`}>{run?.selected_signal || (run ? 'Unavailable' : 'Awaiting data')}{run?.selected_signal === 'BUY' ? <ArrowUpRight size={30} /> : run?.selected_signal === 'SELL' ? <ArrowDownLeft size={30} /> : null}</div></div><div className="decision-confidence">{winning === null ? '—' : `${(winning * 100).toFixed(1)}%`}<span>confidence</span></div></div>
+    <div className="decision-main"><div><span className="eyebrow">MODEL SIGNAL{run && ` · ${asset}`}</span><div className={`decision-word ${String(run?.selected_signal || '').toLowerCase()}`}>{run?.selected_signal || (run ? 'Unavailable' : 'Awaiting data')}{run?.selected_signal === 'BUY' ? <ArrowUpRight size={30} /> : run?.selected_signal === 'SELL' ? <ArrowDownLeft size={30} /> : null}</div></div><div className="decision-confidence">{winning === null ? '—' : `${(winning * 100).toFixed(1)}%`}<span>confidence</span></div></div>
     <div className="confidence-bars">{[['Buy', buy], ['Sell', sell]].map(([label, value]) => <div className="confidence-row" key={label}><div><span>{label}</span><strong>{value === null ? '—' : `${(value * 100).toFixed(1)}%`}</strong></div><div className="confidence-track"><span className={label.toLowerCase()} style={{ width: `${(value ?? 0) * 100}%` }} />{threshold !== null && <Hint text={`${threshold * 100}% threshold`}><i style={{ left: `${threshold * 100}%` }} /></Hint>}</div></div>)}</div>
-    <div className="threshold-note"><span className="threshold-mark" />{threshold === null ? 'Confidence threshold set by session' : `${amount(threshold * 100, 0)}% required to trade`}</div>
-    <div className="decision-result"><div><span className="muted">Outcome</span><Badge action={run?.action} /></div>{run?.rotation && <p className="rotation-note">{hasExit(run) ? `Sold all ${baseAsset(run.rotation.from_symbol)} for USDT.` : `No ${baseAsset(run.rotation.from_symbol)} to sell.`} Switched to {baseAsset(run.symbol)}.</p>}<p>{text}</p></div>
+    <div className="threshold-note"><span className="threshold-mark" />{threshold === null ? 'Confidence threshold set by session' : `${amount(threshold * 100, 0)}% required to enter`}</div>
+    <div className="decision-result"><div><span className="muted">Outcome</span><Badge action={run?.action} /></div>{run?.rotation && <p className="rotation-note">{hasExit(run) ? `Sold all ${baseAsset(run.rotation.from_symbol)} for USDT.` : `Switched from ${baseAsset(run.rotation.from_symbol)} while flat.`} Evaluating {asset}.</p>}<p>{text}</p></div>
     <button className="decision-footer" onClick={() => run && onDetails(run)} disabled={!run}><span><Clock3 size={13} />{age(runTime(run), now)}{old ? ' · Awaiting update' : ''}</span><ArrowRight size={15} /></button>
   </section>
 }
@@ -43,12 +97,16 @@ function exportRuns(runs) {
     'sell_probability', 'fill_price', 'quantity_asset', 'notional_usdt', 'fee_asset', 'fee_amount',
     'fee_equivalent_usdt', 'openrouter_cost_usd', 'cash_before', 'asset_before', 'cash_after', 'asset_after',
     'mark_price', 'model_id', 'skip_reason', 'error_code', ...rotationFields.map(key => 'rotation_' + key),
+    'position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent', 'exit_trigger',
+    'take_profit_percent', 'stop_loss_percent',
     'top_gainers_window', 'switch_lead_threshold', 'leader_relative_lead', 'active_pair_rank', 'top_gainers']
   const escape = value => { const text = String(value ?? ''); return `"${(/^[=+@-]/.test(text) ? "'" + text : text).replaceAll('"', '""')}"` }
   const text = [fields.join(','), ...runs.map(run => {
     const record = { ...run, decision_at: runTime(run), snapshot_at: run.indicators?.snapshot_at,
       candle_open_at: run.indicators?.candle_open_at, last_candle_is_closed: run.indicators?.last_candle_is_closed }
     for (const key of rotationFields) record['rotation_' + key] = run.rotation?.[key]
+    for (const key of ['position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent',
+      'exit_trigger', 'take_profit_percent', 'stop_loss_percent']) record[key] = run.indicators?.[key]
     record.top_gainers_window = rankingWindow(run)
     record.switch_lead_threshold = switchLeadThreshold(run)
     record.leader_relative_lead = relativeLead(run)
@@ -71,9 +129,11 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
   const shown = compact ? filtered.slice(0, size) : filtered.slice(current * size, (current + 1) * size)
   return <section className="panel activity-panel"><div className="panel-heading"><div className="heading-with-count"><h2>{compact ? 'Recent activity' : 'All decisions'}</h2><span className="count-label">{runs.length}</span></div>{compact ? <button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button> : <button className="subtle-button" disabled={!filtered.length} onClick={() => exportRuns(filtered)}><Download size={14} /> Export CSV</button>}</div>
     {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{['ALL', 'BUY', 'SELL', 'HOLD', 'SKIP', 'ERROR', 'SWITCH'].map(action => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setPage(0) }}>{action === 'ALL' ? 'All activity' : action === 'SWITCH' ? 'Pair changes' : action[0] + action.slice(1).toLowerCase()}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
-    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Confidence</th><th>Quantity</th><th>Fill price</th><th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
+    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Signal / PnL</th><th>Quantity</th><th>Fill price</th><th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
       const buy = number(run.buy_probability), sell = number(run.sell_probability)
       const confidence = buy !== null && sell !== null ? Math.max(buy, sell) * 100 : null
+      const trigger = exitTrigger(run)
+      const pnl = number(run.indicators?.net_pnl_percent)
       const asset = baseAsset(run.symbol)
       return <tr key={run.id || run.candle_close_at}>
         <td className="time-cell">{dateTime(runTime(run))}</td>
@@ -81,7 +141,11 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
           {run.rotation && <small>{hasExit(run) ? 'Sold' : 'From'} {baseAsset(run.rotation.from_symbol)}</small>}
         </td>
         <td><Badge action={run.action} /></td>
-        <td>{confidence === null ? '—' : `${confidence.toFixed(1)}%`}</td>
+        <td>{confidence !== null ? `${confidence.toFixed(1)}%`
+          : trigger === 'take_profit' ? <span className="positive">TP {percent(pnl)}</span>
+          : trigger === 'stop_loss' ? <span className="negative">SL {percent(pnl)}</span>
+          : pnl !== null ? <span className={pnl >= 0 ? 'positive' : 'negative'}>{percent(pnl)}</span>
+          : '—'}</td>
         <td>{decimalText(run.quantity_asset)}</td>
         <td>{unitPrice(run.fill_price)}</td>
         <td>{money(run.notional_usdt)}</td>

@@ -100,6 +100,64 @@ export function relativeLead(run) {
   return number(run?.indicators?.leader_relative_lead)
 }
 
+export function isHoldingRun(run) {
+  return Boolean(run && (run.indicators?.position_mode === 'holding' ||
+    (run.action !== 'ERROR' && run.buy_probability == null && run.sell_probability == null)))
+}
+
+export function exitTrigger(run) {
+  const value = run?.exit_trigger ?? run?.indicators?.exit_trigger
+  return value === 'take_profit' || value === 'stop_loss' ? value : null
+}
+
+export function positionInfo(run, session) {
+  const meta = run?.indicators || {}
+  const tp = number(meta.take_profit_percent) ?? number(session?.take_profit_percent)
+  const sl = number(meta.stop_loss_percent) ?? number(session?.stop_loss_percent)
+  return {
+    mode: meta.position_mode || (isHoldingRun(run) ? 'holding' : null),
+    entryUsdt: number(meta.entry_usdt),
+    entryPrice: number(meta.entry_price),
+    entryAt: typeof meta.entry_at === 'string' ? meta.entry_at : null,
+    netPnlUsdt: number(meta.net_pnl_usdt),
+    netPnlPercent: number(run?.net_pnl_percent ?? meta.net_pnl_percent),
+    takeProfitPercent: tp,
+    stopLossPercent: sl,
+    exitTrigger: exitTrigger(run),
+  }
+}
+
+export function livePositionPnl(run, session, quote) {
+  const info = positionInfo(run, session)
+  const asset = number(run?.asset_after)
+  if (!asset || asset <= 0 || !info.entryUsdt || info.entryUsdt <= 0) return info
+  const price = run?.symbol && quote?.symbol === run.symbol ? number(quote.price) : null
+  if (!price || price <= 0) return info
+  const sellFee = number(session?.sell_fee_rate) ?? number(session?.fee_rate) ?? 0.001
+  const netExit = asset * price * (1 - sellFee)
+  const netPnlUsdt = netExit - info.entryUsdt
+  return {
+    ...info,
+    netPnlUsdt,
+    netPnlPercent: (netPnlUsdt / info.entryUsdt) * 100,
+    live: true,
+  }
+}
+
+export function feeRates(session) {
+  const fallback = number(session?.fee_rate)
+  const buy = number(session?.buy_fee_rate) ?? fallback
+  const sell = number(session?.sell_fee_rate) ?? fallback
+  return { buy, sell }
+}
+
+export function feeSummary(session) {
+  const { buy, sell } = feeRates(session)
+  if (buy === null && sell === null) return '—'
+  if (buy === sell) return `${amount(buy * 100, 2)}%`
+  return `Buy ${amount((buy ?? 0) * 100, 3)}% / Sell ${amount((sell ?? 0) * 100, 3)}%`
+}
+
 // These saved metadata fields are not sent to the model by the GAS.
 export function modelInputs(run) {
   return Object.fromEntries(Object.entries(run?.indicators || {}).filter(([key]) =>
@@ -108,6 +166,9 @@ export function modelInputs(run) {
       'top_gainers', 'top_gainers_window', 'top_gainers_24h',
       'switch_lead_threshold', 'leader_relative_lead',
       'active_pair_rank', 'active_pair_change_percent', 'active_pair_market_cap_rank',
+      'position_mode', 'entry_usdt', 'entry_price', 'entry_at',
+      'take_profit_percent', 'stop_loss_percent',
+      'net_pnl_usdt', 'net_pnl_percent', 'exit_trigger',
     ].includes(key)))
 }
 
