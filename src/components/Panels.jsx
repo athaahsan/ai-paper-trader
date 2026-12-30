@@ -129,7 +129,7 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
   const shown = compact ? filtered.slice(0, size) : filtered.slice(current * size, (current + 1) * size)
   return <section className="panel activity-panel"><div className="panel-heading"><div className="heading-with-count"><h2>{compact ? 'Recent activity' : 'All decisions'}</h2><span className="count-label">{runs.length}</span></div>{compact ? <button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button> : <button className="subtle-button" disabled={!filtered.length} onClick={() => exportRuns(filtered)}><Download size={14} /> Export CSV</button>}</div>
     {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{['ALL', 'BUY', 'SELL', 'HOLD', 'SKIP', 'ERROR', 'SWITCH'].map(action => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setPage(0) }}>{action === 'ALL' ? 'All activity' : action === 'SWITCH' ? 'Pair changes' : action[0] + action.slice(1).toLowerCase()}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
-    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th><th>Quantity</th><th>Fill price</th><th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
+    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th>{!compact && <><th>Quantity</th><th>Fill price</th></>}<th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
       const buy = number(run.buy_probability), sell = number(run.sell_probability)
       const activeSignal = run.action !== 'HOLD' && buy !== null && sell !== null
       const buyClass = activeSignal && buy > sell ? 'positive' : ''
@@ -147,8 +147,7 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
         <td className={buyClass}>{buy === null ? '—' : `${(buy * 100).toFixed(1)}%`}</td>
         <td className={sellClass}>{sell === null ? '—' : `${(sell * 100).toFixed(1)}%`}</td>
         <td className={pnlClass}>{pnl === null ? '—' : trigger === 'take_profit' ? `TP ${percent(pnl)}` : trigger === 'stop_loss' ? `SL ${percent(pnl)}` : percent(pnl)}</td>
-        <td>{decimalText(run.quantity_asset)}</td>
-        <td>{unitPrice(run.fill_price)}</td>
+        {!compact && <><td>{decimalText(run.quantity_asset)}</td><td>{unitPrice(run.fill_price)}</td></>}
         <td>{money(run.notional_usdt)}</td>
         <td><button className="icon-button row-open" aria-label={`View ${asset} ${run.action} decision at ${dateTime(runTime(run))} UTC`} onClick={() => onDetails(run)}><ArrowUpRight size={17} /></button></td>
       </tr>

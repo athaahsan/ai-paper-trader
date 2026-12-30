@@ -1,5 +1,5 @@
 import { CircleHelp, Code2, Database, ShieldCheck, SlidersHorizontal, Zap } from 'lucide-react'
-import { amount, candleStatus, dateTime, decimalText, feeSummary, inputTime, isHoldingRun, modelInputs, modelName, money, number, rankingWindow } from '../lib/portfolio'
+import { amount, baseAsset, candleStatus, dateTime, decimalText, feeSummary, inputTime, isHoldingRun, modelInputs, modelName, money, number, rankingWindow } from '../lib/portfolio'
 import { Empty } from './Panels'
 
 const indicatorLabels = {
@@ -34,6 +34,7 @@ export function Strategy({ session, run }) {
   const slLabel = amount(sl * 100, 2).replace(/\.?0+$/, '')
   const windowLabel = rankingWindow(run) || '8h'
   const buyRange = min === null || max === null ? '25–50%' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`
+  const activePair = run?.symbol ? (baseAsset(run.symbol) ? `${baseAsset(run.symbol)} / USDT` : run.symbol) : 'Awaiting first run'
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
     ['01', 'Pick #1 when flat', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (excluding stablecoins and tokenized commodities), ranks available Binance Spot USDT pairs by their rolling ${windowLabel} gain, and selects the current #1 leader.`],
     ['02', 'Read the market', `Google Apps Script calculates technical indicators from ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles, including the current forming candle at capture time. At least 300 candles are required.`],
@@ -43,7 +44,7 @@ export function Strategy({ session, run }) {
     ['06', `Deterministic exit (+${tpLabel}% / −${slLabel}%)`, `When net PnL reaches +${tpLabel}% (Take Profit) or −${slLabel}% (Stop Loss), GAS sells 100% of the held position at the fresh bid with zero leftover dust and unlocks the portfolio to hunt the next #1 gainer.`],
   ].map(([step, title, description]) => <div className="strategy-step" key={step}><span>{step}</span><div><h3>{title}</h3><p>{description}</p></div></div>)}</section>
   <section className="panel settings-card"><div className="panel-heading"><h2>Current session</h2><ShieldCheck size={16} /></div><dl>{[
-    ['Active pair', run?.symbol || 'Awaiting first run'], ['Timeframe', session?.timeframe || '—'], ['Buy size', min === null || max === null ? '—' : `${buyRange} of cash`], ['Sell size', '100% of holdings'], ['Exit targets', `+${tpLabel}% TP / −${slLabel}% SL (net)`], ['Fee rate', feeSummary(session)], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum buy', money(session?.minimum_trade_usdt)], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
+    ['Active pair', activePair], ['Timeframe', session?.timeframe || '—'], ['Buy size', min === null || max === null ? '—' : `${buyRange} of cash`], ['Sell size', '100% of holdings'], ['Exit targets', `+${tpLabel}% TP / −${slLabel}% SL (net)`], ['Fee rate', feeSummary(session)], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum buy', money(session?.minimum_trade_usdt)], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
   ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><p className="panel-footnote">Entry buys follow Binance quantity and notional limits. Deterministic exits sell 100% of the held balance cleanly.</p></section>
   <div className="strategy-note"><CircleHelp size={18} /><p>This is a public paper-trading portfolio. Trades are simulated and no real orders are placed. Performance includes recorded buy and sell fees. Portfolio values are in USDT. AI costs are tracked separately in USD.</p></div></div>
 }

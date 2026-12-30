@@ -18,11 +18,13 @@ const studyColors = { ...colors, upper: colors.bands, middle: colors.bands, lowe
   macdLine: colors.macd, signalLine: colors.EXIT, plusDI: colors.BUY, minusDI: colors.SELL }
 const initial = { volume: true }
 const eventLabels = { BUY: 'Buy', SELL: 'Sell', EXIT: 'Forced sale', HOLD: 'Hold', SKIP: 'Skip' }
+const eventTitle = event => event.exitTrigger === 'take_profit'
+  ? 'Take profit' : event.exitTrigger === 'stop_loss' ? 'Stop loss' : eventLabels[event.action]
 
 function MarkerDetails({ items, asset }) {
   return items.map((event, i) => <div className="marker-info" key={i}>
     <strong style={{ color: colors[event.action] }}>
-      {event.exitTrigger === 'take_profit' ? 'Take profit' : event.exitTrigger === 'stop_loss' ? 'Stop loss' : eventLabels[event.action]} · {asset}
+      {eventTitle(event)} · {asset}
     </strong>
     <span>{dateTime(event.at)}:{new Date(event.at).toISOString().slice(17, 19)} UTC</span>
     {event.quantity != null && <span>{decimalText(event.quantity)} {asset} @ {unitPrice(event.price)}</span>}
@@ -111,7 +113,7 @@ function PairChart({ symbol, rows, interval, studies, flags, setFlags }) {
   const eventOptions = useMemo(() => [
     { value: 'latest', label: events.length ? 'Jump to event' : 'No visible events', icon: LocateFixed },
     ...events.slice().reverse().map(event => ({
-      value: event.at + event.action, label: `${dateTime(event.at)} UTC · ${eventLabels[event.action]}`,
+      value: event.at + event.action, label: `${dateTime(event.at)} UTC · ${eventTitle(event)}`,
       color: colors[event.action],
     })),
   ], [events])
@@ -173,7 +175,7 @@ function MarketChart({ active, rows, timeframe }) {
     <PairChart key={symbol + interval} {...{ symbol, interval, rows, studies, flags, setFlags }} />
     <footer>
       <span>Binance Spot · Indicators follow the displayed candles. See Activity for the original snapshots.</span>
-      <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™ © 2025 TradingView, Inc.</a>
+      <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™</a>
     </footer>
   </section>
 }

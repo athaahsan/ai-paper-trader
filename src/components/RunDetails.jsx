@@ -54,7 +54,7 @@ export default function RunDetails({ run, onClose }) {
   useEffect(() => { if (!ref.current.open) ref.current.showModal() }, [])
   return <dialog ref={ref} className="run-dialog" aria-label="Decision details" onClose={onClose} onClick={event => { if (event.target === event.currentTarget) ref.current.close() }}><div className="dialog-content"><div className="dialog-heading"><div><span className="eyebrow">{asset} / USDT · DECISION RECORD</span><h2>{dateTime(runTime(run))} <span>UTC</span></h2></div><button className="icon-button" aria-label="Close decision details" onClick={() => ref.current.close()}><X size={20} /></button></div>
     <div className="detail-status"><Badge action={run.action} /><span>{holdingRun ? 'Deterministic TP/SL (Gemini skipped)' : run.model_id || 'Model unavailable'}</span></div>
-    <Ranking run={run} />
+    {!holdingRun && <Ranking run={run} />}
     <PositionSummary run={run} />
     <Rotation run={run} />
     {(run.skip_reason || run.error_code) && <div className="notice">{reasonLabels[run.skip_reason || run.error_code] || run.skip_reason || run.error_code}</div>}
