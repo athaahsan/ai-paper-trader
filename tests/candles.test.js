@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-import { mergeCandles, pairEvents, parseCandles } from '../src/lib/candles.js'
+import { mergeCandles, pairEvents, parseCandles, tradeConnectors } from '../src/lib/candles.js'
 import { indicatorSeries } from '../src/lib/indicators.js'
 
 const seconds = time => Date.parse('2026-12-29T' + time + 'Z') / 1000
@@ -25,6 +25,7 @@ test('plot each side of a rotation on its own symbol and actual quote candle', (
   assert.equal(buy.price, '0.00000001')
   assert.equal(buy.confidence, 81)
   assert.equal(pairEvents([run], 'SOLUSDT', '5m', {})[0].time, seconds('12:10:00'))
+  assert.equal(pairEvents([run], 'PEPEUSDT', '1m', {})[0].time, seconds('12:15:00'))
   assert.equal(pairEvents([run], 'PEPEUSDT', '5m', {})[0].time, seconds('12:15:00'))
   assert.equal(pairEvents([run], 'PEPEUSDT', '1h', {})[0].time, seconds('12:00:00'))
   assert.equal(pairEvents([run], 'OTHERUSDT', '15m', {}).length, 0)
@@ -44,6 +45,22 @@ test('optional markers retain all decisions sharing a chart candle in time order
   const events = options => pairEvents([skip, run, hold], 'PEPEUSDT', '1h', options).map(e => e.action)
   assert.deepEqual(events({}), ['BUY'])
   assert.deepEqual(events({ hold: true, skip: true }), ['HOLD', 'BUY', 'SKIP'])
+})
+
+test('tradeConnectors pairs buys with subsequent sells and classifies TP/SL outcome', () => {
+  const paired = tradeConnectors([
+    { action: 'BUY', time: 300, price: '100' },
+    { action: 'SELL', time: 900, price: '102.5', exitTrigger: 'take_profit', netPnlPercent: 2.3 },
+    { action: 'BUY', time: 1200, price: '105' },
+    { action: 'SELL', time: 1200, price: '103', exitTrigger: 'stop_loss', netPnlPercent: -2.1 },
+    { action: 'BUY', time: 1500, price: '104' },
+    { action: 'SELL', time: 2100, price: '101.8', exitTrigger: 'stop_loss', netPnlPercent: -2.3 },
+    { action: 'BUY', time: 2400, price: '102' },
+  ])
+  assert.deepEqual(paired, [
+    { fromTime: 300, fromPrice: 100, toTime: 900, toPrice: 102.5, win: true },
+    { fromTime: 1500, fromPrice: 104, toTime: 2100, toPrice: 101.8, win: false },
+  ])
 })
 
 test('a refreshed forming candle replaces its previous values without duplicating time', () => {

@@ -1,6 +1,6 @@
 import { exitTrigger, hasExit, number, runTime } from './portfolio.js'
 
-export const intervals = { '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }
+export const intervals = { '1m': 60, '5m': 300, '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 }
 
 export function parseCandles(data) {
   if (!Array.isArray(data) || !data.length) throw new Error('No candles returned by Binance')
@@ -46,4 +46,31 @@ export function pairEvents(rows, symbol, interval, options) {
     })
   }
   return events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))
+}
+
+export function tradeConnectors(events) {
+  const connectors = []
+  let openBuy = null
+  for (const event of events) {
+    const fill = number(event.price)
+    if (event.action === 'BUY' && fill !== null && fill > 0) {
+      openBuy = { time: event.time, price: fill }
+    } else if ((event.action === 'SELL' || event.action === 'EXIT') && openBuy && fill !== null && fill > 0) {
+      if (event.time > openBuy.time) {
+        const win = event.exitTrigger === 'take_profit'
+          ? true
+          : event.exitTrigger === 'stop_loss'
+            ? false
+            : event.netPnlPercent != null
+              ? event.netPnlPercent >= 0
+              : fill >= openBuy.price
+        connectors.push({
+          fromTime: openBuy.time, fromPrice: openBuy.price,
+          toTime: event.time, toPrice: fill, win,
+        })
+      }
+      openBuy = null
+    }
+  }
+  return connectors
 }

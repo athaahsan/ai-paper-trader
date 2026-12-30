@@ -5,7 +5,7 @@ import { useCandles } from '../hooks/useCandles'
 import { intervals, pairEvents } from '../lib/candles'
 import { indicatorSeries } from '../lib/indicators'
 import { colors, makePlot } from '../lib/marketPlot'
-import { baseAsset, dateTime, decimalText, percent, reasonLabels, unitPrice } from '../lib/portfolio'
+import { amount, baseAsset, dateTime, decimalText, feeRates, number, percent, positionInfo, reasonLabels, unitPrice } from '../lib/portfolio'
 import './MarketChart.css'
 
 const toggles = {
@@ -35,7 +35,7 @@ function MarkerDetails({ items, asset }) {
   </div>)
 }
 
-function Plot({ bars, studies, events, options, target, asset, reset }) {
+function Plot({ bars, studies, events, overlay, options, target, asset, reset }) {
   const container = useRef(null)
   const plot = useRef(null)
   const previousRange = useRef(null)
@@ -51,8 +51,8 @@ function Plot({ bars, studies, events, options, target, asset, reset }) {
     }
   }, [studies])
   useLayoutEffect(() => {
-    plot.current.update(bars, values, events)
-  }, [bars, values, events])
+    plot.current.update(bars, values, events, overlay)
+  }, [bars, values, events, overlay])
   useLayoutEffect(() => {
     plot.current.focus(target, previousRange.current)
     previousRange.current = null
@@ -89,12 +89,13 @@ function Plot({ bars, studies, events, options, target, asset, reset }) {
           onClick={() => options.toggle(action.toLowerCase())}>{label}</button>
         return <span key={action}><i style={{ color: colors[action] }}>{action === 'BUY' ? '↑' : '↓'}</i> {label}</span>
       })}
+      <span><i style={{ color: '#f5f7fa' }}>•</i> Fill price</span>
       <span>Hover or tap a candle for its decisions</span>
     </div>
   </>
 }
 
-function ChartWindow({ symbol, interval, target, endTime, options, studies, events, reset }) {
+function ChartWindow({ symbol, interval, target, endTime, options, studies, events, overlay, reset }) {
   const { bars, error, retry } = useCandles(symbol, interval, endTime)
   return <>
     {error && <div className="chart-warning" role="status">
@@ -102,11 +103,11 @@ function ChartWindow({ symbol, interval, target, endTime, options, studies, even
       <button className="text-button" onClick={retry}>Retry</button>
     </div>}
     {!bars.length && !error && <div className="plot-loading">Loading {symbol} candles…</div>}
-    {!!bars.length && <Plot {...{ bars, studies, events, options, target, reset }} asset={baseAsset(symbol)} />}
+    {!!bars.length && <Plot {...{ bars, studies, events, overlay, options, target, reset }} asset={baseAsset(symbol)} />}
   </>
 }
 
-function PairChart({ symbol, rows, interval, studies, flags, setFlags }) {
+function PairChart({ symbol, rows, latest, session, interval, studies, flags, setFlags }) {
   const [jump, setJump] = useState('latest')
   const [reset, setReset] = useState(0)
   const events = useMemo(() => pairEvents(rows, symbol, interval, flags), [rows, symbol, interval, flags])
@@ -120,6 +121,36 @@ function PairChart({ symbol, rows, interval, studies, flags, setFlags }) {
   const selection = events.find(event => event.at + event.action === jump)
   const target = selection?.time
   const [historicEnd, setHistoricEnd] = useState(null)
+  const overlay = useMemo(() => {
+    const lines = []
+    if (!historicEnd && latest?.symbol === symbol && number(latest.asset_after) > 0) {
+      const info = positionInfo(latest, session)
+      const entry = info.entryPrice ?? (latest.action === 'BUY' ? number(latest.fill_price) : null)
+      if (entry && entry > 0) {
+        const tp = info.takeProfitPercent ?? 0.02
+        const sl = info.stopLossPercent ?? 0.02
+        const { buy, sell } = feeRates(session)
+        const factor = (1 - (buy ?? 0.001)) * (1 - (sell ?? 0.001))
+        const tpLabel = amount(tp * 100, 2).replace(/\.?0+$/, '')
+        const slLabel = amount(sl * 100, 2).replace(/\.?0+$/, '')
+        lines.push(
+          { price: entry * (1 + tp) / factor, color: colors.BUY, style: 'dashed', title: `TP +${tpLabel}%` },
+          { price: entry, color: '#ee9b5f', style: 'dotted', title: 'Entry' },
+          { price: entry * (1 - sl) / factor, color: colors.SELL, style: 'dashed', title: `SL −${slLabel}%` },
+        )
+      }
+    }
+    const selPrice = number(selection?.price)
+    if (selPrice && selPrice > 0) {
+      lines.push({
+        price: selPrice,
+        color: colors[selection.action] || '#f5f7fa',
+        style: 'dashed',
+        title: eventTitle(selection),
+      })
+    }
+    return lines
+  }, [historicEnd, latest, session, symbol, selection])
   function go(value) {
     const selected = events.find(event => event.at + event.action === value)
     const step = intervals[interval] * 1000
@@ -142,11 +173,11 @@ function PairChart({ symbol, rows, interval, studies, flags, setFlags }) {
     </div>
     {selection && <div className="selected-trade"><MarkerDetails items={[selection]} asset={baseAsset(symbol)} /></div>}
     <ChartWindow key={historicEnd} symbol={symbol} interval={interval} target={target} endTime={historicEnd}
-      options={{ flags, toggle }} studies={studies} events={events} reset={reset} />
+      options={{ flags, toggle }} studies={studies} events={events} overlay={overlay} reset={reset} />
   </>
 }
 
-function MarketChart({ active, rows, timeframe }) {
+function MarketChart({ active, rows, latest, session, timeframe }) {
   const [pair, setPair] = useState('follow')
   const [interval, setIntervalChoice] = useState(() => (intervals[timeframe] ? timeframe : '5m'))
   const [studies, setStudies] = useState(initial)
@@ -172,7 +203,7 @@ function MarketChart({ active, rows, timeframe }) {
         <button key={key} aria-pressed={Boolean(studies[key])} style={{ '--study-color': colors[key] }}
           onClick={() => setStudies(old => ({ ...old, [key]: !old[key] }))}>{label}</button>)}
     </div>
-    <PairChart key={symbol + interval} {...{ symbol, interval, rows, studies, flags, setFlags }} />
+    <PairChart key={symbol + interval} {...{ symbol, interval, rows, latest, session, studies, flags, setFlags }} />
     <footer>
       <span>Binance Spot · Indicators follow the displayed candles. See Activity for the original snapshots.</span>
       <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™</a>

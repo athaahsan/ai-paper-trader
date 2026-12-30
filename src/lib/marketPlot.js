@@ -2,6 +2,7 @@ import {
   CandlestickSeries, HistogramSeries, LineSeries, createChart, createSeriesMarkers,
   createTextWatermark, CrosshairMode, LineStyle,
 } from 'lightweight-charts'
+import { tradeConnectors } from './candles'
 
 const green = '#6cd3a4', red = '#ef858b', orange = '#ffae62'
 export const colors = {
@@ -35,7 +36,7 @@ export function makePlot(container, options, inspect) {
   const price = chart.addSeries(CandlestickSeries, {
     upColor: green, downColor: red, wickUpColor: green, wickDownColor: red, borderVisible: false,
   })
-  const markers = createSeriesMarkers(price, [])
+  const markers = createSeriesMarkers(price, [], { zOrder: 'top' })
   const volume = options.volume && chart.addSeries(HistogramSeries, {
     priceScaleId: 'volume', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false,
   })
@@ -89,6 +90,8 @@ export function makePlot(container, options, inspect) {
   chart.subscribeClick(pointer)
   const scale = chart.timeScale()
   let lastPrecision, bars = []
+  let priceLines = [], lastOverlayKey = ''
+  let tradeSeries = [], lastTradeKey = ''
   return {
     dispose() { chart.remove() },
     range() { return scale.getVisibleLogicalRange() },
@@ -99,7 +102,7 @@ export function makePlot(container, options, inspect) {
       const to = Math.min(bars.length + 4, center == null ? Infinity : center + size / 2)
       scale.setVisibleLogicalRange({ from: Math.max(-1, to - size), to })
     },
-    update(data, values, events) {
+    update(data, values, events, overlay = []) {
       if (bars !== data) {
         bars = data
         const precision = precisionFor(bars)
@@ -132,7 +135,7 @@ export function makePlot(container, options, inspect) {
       const times = new Set(bars.map(b => b.time))
       const seen = new Set()
       const marks = []
-      for (const { time, action } of events) {
+      for (const { time, action, price: fillRaw } of events) {
         const id = time + action
         if (!times.has(time) || seen.has(id)) continue
         seen.add(id)
@@ -140,8 +143,51 @@ export function makePlot(container, options, inspect) {
         marks.push({ time, color: colors[action], position: buy ? 'belowBar' : 'aboveBar',
           shape: buy ? 'arrowUp' : sell ? 'arrowDown' : action === 'SKIP' ? 'square' : 'circle',
           size: buy || sell ? 1.2 : 0.6 })
+        const fill = Number(fillRaw)
+        if ((buy || sell) && Number.isFinite(fill) && fill > 0) {
+          marks.push({ time, color: '#f5f7fa', position: 'atPriceMiddle', price: fill, shape: 'circle', size: 0.55 })
+        }
       }
       markers.setMarkers(marks)
+
+      const visibleTrades = tradeConnectors(events)
+        .filter(item => times.has(item.fromTime) && times.has(item.toTime))
+        .slice(-30)
+      const tradeKey = JSON.stringify(visibleTrades)
+      if (tradeKey !== lastTradeKey) {
+        for (const series of tradeSeries) chart.removeSeries(series)
+        tradeSeries = visibleTrades.map(item => {
+          const series = chart.addSeries(LineSeries, {
+            color: item.win ? '#6cd3a4b8' : '#ef858bb8',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+            autoscaleInfoProvider: () => null,
+          }, 0)
+          series.setData([
+            { time: item.fromTime, value: item.fromPrice },
+            { time: item.toTime, value: item.toPrice },
+          ])
+          return series
+        })
+        lastTradeKey = tradeKey
+      }
+
+      const overlayKey = JSON.stringify(overlay)
+      if (overlayKey !== lastOverlayKey) {
+        for (const existing of priceLines) price.removePriceLine(existing)
+        priceLines = overlay.map(item => price.createPriceLine({
+          price: item.price,
+          color: item.color,
+          lineWidth: 1,
+          lineStyle: item.style === 'dotted' ? LineStyle.Dotted : LineStyle.Dashed,
+          axisLabelVisible: true,
+          title: item.title,
+        }))
+        lastOverlayKey = overlayKey
+      }
     },
   }
 }
