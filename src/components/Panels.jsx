@@ -129,11 +129,14 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
   const shown = compact ? filtered.slice(0, size) : filtered.slice(current * size, (current + 1) * size)
   return <section className="panel activity-panel"><div className="panel-heading"><div className="heading-with-count"><h2>{compact ? 'Recent activity' : 'All decisions'}</h2><span className="count-label">{runs.length}</span></div>{compact ? <button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button> : <button className="subtle-button" disabled={!filtered.length} onClick={() => exportRuns(filtered)}><Download size={14} /> Export CSV</button>}</div>
     {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{['ALL', 'BUY', 'SELL', 'HOLD', 'SKIP', 'ERROR', 'SWITCH'].map(action => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setPage(0) }}>{action === 'ALL' ? 'All activity' : action === 'SWITCH' ? 'Pair changes' : action[0] + action.slice(1).toLowerCase()}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
-    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Signal / PnL</th><th>Quantity</th><th>Fill price</th><th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
+    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th><th>Quantity</th><th>Fill price</th><th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
       const buy = number(run.buy_probability), sell = number(run.sell_probability)
-      const confidence = buy !== null && sell !== null ? Math.max(buy, sell) * 100 : null
+      const activeSignal = run.action !== 'HOLD' && buy !== null && sell !== null
+      const buyClass = activeSignal && buy > sell ? 'positive' : ''
+      const sellClass = activeSignal && sell > buy ? 'negative' : ''
       const trigger = exitTrigger(run)
       const pnl = number(run.indicators?.net_pnl_percent)
+      const pnlClass = pnl === null ? '' : pnl > 0 ? 'positive' : pnl < 0 ? 'negative' : ''
       const asset = baseAsset(run.symbol)
       return <tr key={run.id || run.candle_close_at}>
         <td className="time-cell">{dateTime(runTime(run))}</td>
@@ -141,11 +144,9 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
           {run.rotation && <small>{hasExit(run) ? 'Sold' : 'From'} {baseAsset(run.rotation.from_symbol)}</small>}
         </td>
         <td><Badge action={run.action} /></td>
-        <td>{confidence !== null ? `${confidence.toFixed(1)}%`
-          : trigger === 'take_profit' ? <span className="positive">TP {percent(pnl)}</span>
-          : trigger === 'stop_loss' ? <span className="negative">SL {percent(pnl)}</span>
-          : pnl !== null ? <span className={pnl >= 0 ? 'positive' : 'negative'}>{percent(pnl)}</span>
-          : '—'}</td>
+        <td className={buyClass}>{buy === null ? '—' : `${(buy * 100).toFixed(1)}%`}</td>
+        <td className={sellClass}>{sell === null ? '—' : `${(sell * 100).toFixed(1)}%`}</td>
+        <td className={pnlClass}>{pnl === null ? '—' : trigger === 'take_profit' ? `TP ${percent(pnl)}` : trigger === 'stop_loss' ? `SL ${percent(pnl)}` : percent(pnl)}</td>
         <td>{decimalText(run.quantity_asset)}</td>
         <td>{unitPrice(run.fill_price)}</td>
         <td>{money(run.notional_usdt)}</td>
