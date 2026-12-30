@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, ChevronLeft, ChevronRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
 import { CoinIcon } from './Market'
 import { age, amount, baseAsset, dateTime, decimalText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, number, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
@@ -121,15 +121,19 @@ function exportRuns(runs) {
 
 export function ActivityTable({ runs, compact, loading, hours, onDetails, onViewAll }) {
   const [filter, setFilter] = useState('ALL')
-  const [page, setPage] = useState(0)
+  const [visible, setVisible] = useState(100)
+  const scrollRef = useRef(null)
   const filtered = filter === 'ALL' ? runs : runs.filter(run => filter === 'SWITCH' ? run.rotation : run.action === filter)
-  const size = compact ? 5 : 12
-  const pageCount = Math.max(1, Math.ceil(filtered.length / size))
-  const current = Math.min(page, pageCount - 1)
-  const shown = compact ? filtered.slice(0, size) : filtered.slice(current * size, (current + 1) * size)
+  const shown = compact ? filtered.slice(0, 5) : filtered.slice(0, visible)
+  const hasMore = !compact && shown.length < filtered.length
+  function onScroll(event) {
+    if (!hasMore) return
+    const el = event.currentTarget
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) setVisible(n => n + 100)
+  }
   return <section className="panel activity-panel"><div className="panel-heading"><div className="heading-with-count"><h2>{compact ? 'Recent activity' : 'All decisions'}</h2><span className="count-label">{runs.length}</span></div>{compact ? <button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button> : <button className="subtle-button" disabled={!filtered.length} onClick={() => exportRuns(filtered)}><Download size={14} /> Export CSV</button>}</div>
-    {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{['ALL', 'BUY', 'SELL', 'HOLD', 'SKIP', 'ERROR', 'SWITCH'].map(action => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setPage(0) }}>{action === 'ALL' ? 'All activity' : action === 'SWITCH' ? 'Pair changes' : action[0] + action.slice(1).toLowerCase()}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
-    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div className="table-scroll"><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th>{!compact && <><th>Quantity</th><th>Fill price</th></>}<th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
+    {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{['ALL', 'BUY', 'SELL', 'HOLD', 'SKIP', 'ERROR', 'SWITCH'].map(action => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setVisible(100); if (scrollRef.current) scrollRef.current.scrollTop = 0 }}>{action === 'ALL' ? 'All activity' : action === 'SWITCH' ? 'Pair changes' : action[0] + action.slice(1).toLowerCase()}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
+    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div ref={scrollRef} className={compact ? 'table-scroll' : 'table-scroll table-scroll-tall'} onScroll={compact ? undefined : onScroll}><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th>{!compact && <><th>Quantity</th><th>Fill price</th></>}<th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
       const buy = number(run.buy_probability), sell = number(run.sell_probability)
       const activeSignal = run.action !== 'HOLD' && buy !== null && sell !== null
       const buyClass = activeSignal && buy > sell ? 'positive' : ''
@@ -152,6 +156,6 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
         <td><button className="icon-button row-open" aria-label={`View ${asset} ${run.action} decision at ${dateTime(runTime(run))} UTC`} onClick={() => onDetails(run)}><ArrowUpRight size={17} /></button></td>
       </tr>
     })}</tbody></table></div>}
-    <div className="table-footer"><span>{compact ? `Latest decisions · ${hours === 168 ? '7-day' : `${hours}-hour`} view` : `${filtered.length ? current * size + 1 : 0}–${Math.min((current + 1) * size, filtered.length)} of ${filtered.length} decisions`}</span>{compact ? <span><span className="small-circle" /> Recorded by Google Apps Script</span> : <div className="pagination"><button className="icon-button" disabled={current === 0} onClick={() => setPage(current - 1)} aria-label="Previous page"><ChevronLeft size={16} /></button><span>{current + 1} / {pageCount}</span><button className="icon-button" disabled={current + 1 >= pageCount} onClick={() => setPage(current + 1)} aria-label="Next page"><ChevronRight size={16} /></button></div>}</div>
+    <div className="table-footer"><span>{compact ? `Latest decisions · ${hours === 168 ? '7-day' : `${hours}-hour`} view` : hasMore ? `Showing ${shown.length} of ${filtered.length} decisions` : `${filtered.length} ${filtered.length === 1 ? 'decision' : 'decisions'}`}</span>{hasMore ? <button className="text-button" onClick={() => setVisible(n => n + 100)}>Load more</button> : <span><span className="small-circle" /> Recorded by Google Apps Script</span>}</div>
   </section>
 }
