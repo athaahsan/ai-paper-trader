@@ -107,7 +107,7 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
     take_profit_percent, stop_loss_percent
   ) values (
     'Gemini paper trading', '5m', 1000, 0.67,
-    0.25, 0.50, 5,
+    0.20, 0.50, 5,
     0.001, 0.001, 0.001,
     0.02, 0.02
   );
@@ -132,7 +132,7 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 - GAS fetches up to 1,000 candles (minimum 300 required) on `CONFIG.TIMEFRAME` (`5m`), including the currently forming candle, and computes EMA (20/50/100), RSI (14), MACD histogram (12/26/9), Bollinger Bands (20, 2), and ADX/+DI/−DI (14).
 - Only technical indicators are sent to Gemini; ranking and timing metadata stay separate in `indicators` for the dashboard.
 - Signals below `probability_threshold` (67%) result in `HOLD`. A `SELL` signal while flat logs `SKIP` (`no_asset`).
-- A qualifying `BUY` scales linearly from `min_trade_fraction` (`25%`) to `max_trade_fraction` (`50%`) of available cash, checks Binance lot/notional filters and `minimum_trade_usdt` ($5), fills at a fresh post-inference ask, and deducts `buy_fee_rate` (`0.1%`) in the base asset.
+- A qualifying `BUY` scales linearly from `min_trade_fraction` (`20%`) to `max_trade_fraction` (`50%`) of available cash, checks Binance lot/notional filters and `minimum_trade_usdt` ($5), fills at a fresh post-inference ask, and deducts `buy_fee_rate` (`0.1%`) in the base asset.
 
 ### 3. Position lock & deterministic exit
 - While holding (`asset > 0`), pair rotation, CoinGecko ranking, extra buys, and Gemini inference are disabled.

@@ -33,7 +33,7 @@ export function Strategy({ session, run }) {
   const tpLabel = amount(tp * 100, 2).replace(/\.?0+$/, '')
   const slLabel = amount(sl * 100, 2).replace(/\.?0+$/, '')
   const windowLabel = rankingWindow(run) || '8h'
-  const buyRange = min === null || max === null ? '25–50%' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`
+  const buyRange = min === null || max === null ? '20–50%' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`
   const activePair = run?.symbol ? (baseAsset(run.symbol) ? `${baseAsset(run.symbol)} / USDT` : run.symbol) : 'Awaiting first run'
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
     ['01', 'Pick #1 when flat', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (excluding stablecoins and tokenized commodities), ranks available Binance Spot USDT pairs by their rolling ${windowLabel} gain, and selects the current #1 leader.`],
