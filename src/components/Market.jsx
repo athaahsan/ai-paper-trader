@@ -62,7 +62,7 @@ export function Ranking({ run, session }) {
     }
   }
   return <section className="ranking" aria-label={`Recorded ${windowLabel} gainers`}>
-    <div><strong>Top gainers · {windowLabel}{leaders.every(coin => coin.market_cap_rank) && ' · Top 100 by cap'}</strong><small>Run at {dateTime(inputTime(run))} UTC{leadNote}</small></div>
+    <div><strong>Top gainers · {windowLabel}{leaders.every(coin => coin.market_cap_rank) && <> · <Hint text="CoinGecko top 100, excluding stablecoins and tokenized commodities"><span>Top 100 by cap</span></Hint></>}</strong><small>Run at {dateTime(inputTime(run))} UTC{leadNote}</small></div>
     <ol>{entries.map(({ symbol, change_percent, market_cap_rank, rank }) =>
       <li key={symbol} className={symbol === run.symbol ? 'active-pair' : ''}>
         <span>#{rank}</span>
@@ -79,7 +79,7 @@ export default function Market({ run, session, quote, fresh, now }) {
   if (!run) return <div className="market-strip">
     <div className="market-identity"><span className="asset-icon"><Radar size={20} /></span>
       <div><strong>Waiting for the first pair</strong>
-        <small>The first run selects the largest 8h gain among Binance Spot USDT pairs in CoinGecko’s top 100 by market cap.</small>
+        <small>The first run selects the largest 8h gain among Binance Spot USDT pairs in CoinGecko’s top 100 (excluding stablecoins and tokenized commodities).</small>
       </div>
     </div>
   </div>

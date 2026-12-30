@@ -81,6 +81,7 @@ function Plot({ bars, studies, events, options, target, asset, reset }) {
     </div>
     <div className="marker-legend">
       {Object.entries(eventLabels).map(([action, label]) => {
+        if (action === 'EXIT' && !events.some(event => event.action === 'EXIT')) return null
         if (['HOLD', 'SKIP'].includes(action)) return <button type="button" key={action}
           style={{ '--study-color': colors[action] }} aria-pressed={Boolean(options.flags[action.toLowerCase()])}
           onClick={() => options.toggle(action.toLowerCase())}>{label}</button>
