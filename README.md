@@ -47,10 +47,11 @@ Paste [gas/Code.gs](gas/Code.gs) into a standalone Google Apps Script project (V
 | `OPENROUTER_API_KEY` | OpenRouter API key for the Decisions endpoint (`CONFIG.MODEL`). |
 | `COINGECKO_DEMO_API_KEY` | Free Demo API key from the [CoinGecko Developer Dashboard](https://www.coingecko.com/en/developers/dashboard) to avoid shared-IP HTTP 429 rate limits in GAS. |
 
-GAS also stores three internal keys in Script Properties automatically—leave them alone:
+GAS also stores four internal keys in Script Properties automatically—leave them alone:
 - `COINGECKO_TOP100_V3` — cached CoinGecko top-100 market-cap list excluding `CONFIG.EXCLUDED_CATEGORIES` (refreshed hourly).
 - `COINGECKO_RETRY_AT` — cooldown timestamp set if CoinGecko returns HTTP 429.
-- `FLAT_SKIP_UNTIL` — cached next `5m` boundary timestamp while flat so the 1-minute trigger returns locally in ~50ms with zero API calls on in-between minutes.
+- `FLAT_SKIP_UNTIL` — cached next `5m` boundary timestamp while flat so the 1-minute trigger returns locally with zero API calls on in-between minutes.
+- `HOLDING_STATE` — cached open-position snapshot until the current `5m` boundary so mid-`5m` `1m` TP/SL checks call only Binance `bookTicker` (zero Supabase calls on quiet `HOLD`s; any TP/SL hit always re-verifies live Supabase before selling).
 
 ### 3. GAS Trigger (managed manually)
 
@@ -114,7 +115,7 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 - **Wipe runs on the current session:** Pause the GAS trigger, delete rows from `ai_paper_trader_runs`, then re-enable the trigger.
 
 ### Quota & rate-limit notes
-- **GAS consumer limits:** 90 min/day total trigger runtime and 20,000 URL Fetch calls/day. With the 1-minute trigger, flat runs cache `FLAT_SKIP_UNTIL` so in-between minutes return locally in ~50ms (~30 min/day, ~2,950 fetches), and holding runs do a lightweight 1-call `bookTicker` check (~26 min/day, ~6,900 fetches)—both comfortably under limits.
+- **GAS consumer limits:** 90 min/day total trigger runtime and 20,000 URL Fetch calls/day. With the 1-minute trigger, `FLAT_SKIP_UNTIL` skips in-between flat minutes locally (~43 min/day, ~2,950 fetches) and `HOLDING_STATE` skips Supabase on quiet mid-`5m` holding checks (~40 min/day, ~3,450 fetches)—both comfortably under limits.
 - **CoinGecko Demo plan:** 10,000 calls/month. Caching the top-100 list and `CONFIG.EXCLUDED_CATEGORIES` (`stablecoins`, `tokenized-commodities`) together for 1 hour caps usage at ~2,232 calls/month (and less while holding, since holding runs skip CoinGecko).
 - **Duplicate-candle guard:** Flat entries run at most once per `5m` candle (`FLAT_SKIP_UNTIL` + Supabase `candle_close_at` check). Mid-`5m` holding checks stay silent on `HOLD` and write immediately on `TP`/`SL` using a `+1ms` `candle_close_at` offset.
 

@@ -1,7 +1,27 @@
 // Paste into a standalone Google Apps Script project using the V8 runtime.
-// Script Properties: SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY.
-// Also set COINGECKO_DEMO_API_KEY. Manage a 1-minute trigger in the Apps Script Triggers panel
-// (5m flat entries, 1m holding TP/SL checks).
+// Keep runPaperTrader() as the FIRST function in this file so Apps Script's Run button
+// and new Triggers default to it automatically.
+//
+// Required Script Properties (set manually):
+//   SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY, COINGECKO_DEMO_API_KEY
+//
+// Managed Script Properties (written automatically by GAS):
+//   COINGECKO_TOP100_V3 - hourly cached CoinGecko top-100 list excluding CONFIG.EXCLUDED_CATEGORIES.
+//   COINGECKO_RETRY_AT  - HTTP 429 cooldown timestamp for CoinGecko.
+//   FLAT_SKIP_UNTIL     - epoch ms of current 5m candle end while flat; lets 1m triggers exit
+//                         locally in ~0.8s with 0 API calls on the 4 in-between minutes.
+//   HOLDING_STATE       - JSON snapshot of the open position until the current 5m candle end;
+//                         lets 1m triggers check Binance bookTicker with 0 Supabase calls on
+//                         quiet mid-5m minutes. Any TP/SL trigger ALWAYS re-verifies against
+//                         live Supabase before writing a SELL. Both caches auto-expire every 5m.
+//
+// Trigger & execution architecture (set manually in Apps Script -> Triggers: Every 1 minute):
+//   - Flat (asset == 0): evaluates #1 8h gainer + Gemini once per 5m candle (in-between 4 mins
+//     return via FLAT_SKIP_UNTIL).
+//   - Holding (asset > 0): pair is locked (no rotation, no Gemini). Checks net PnL against
+//     +TP / -SL every 1m. Quiet mid-5m checks do not write DB rows; 5m boundaries always log a
+//     HOLD/SELL snapshot. Mid-5m TP/SL exits write immediately with candle_close_at = prev + 1ms
+//     so they stay unique, sort strictly newest, and wait for the next 5m bar to hunt #1 again.
 const CONFIG = {
   TIMEFRAME: '5m',
   RANK_WINDOW: '8h',
@@ -16,24 +36,7 @@ const CONFIG = {
 const SCALE = BigInt('1' + '0'.repeat(24));
 const ZERO = BigInt('0');
 const FLAT_SKIP_KEY = 'FLAT_SKIP_UNTIL';
-
-function shouldSkipFlat(properties) {
-  const until = Number(properties.getProperty(FLAT_SKIP_KEY));
-  const now = Date.now();
-  return Number.isFinite(until) && until > now && until - now <= candleIntervalMs(CONFIG.TIMEFRAME) + 5000;
-}
-
-function setFlatSkipUntil(properties, ms) {
-  if (Number.isFinite(ms) && ms > Date.now()) {
-    properties.setProperty(FLAT_SKIP_KEY, String(ms));
-  } else {
-    properties.deleteProperty(FLAT_SKIP_KEY);
-  }
-}
-
-function clearFlatSkipUntil(properties) {
-  properties.deleteProperty(FLAT_SKIP_KEY);
-}
+const HOLDING_STATE_KEY = 'HOLDING_STATE';
 
 function runPaperTrader() {
   const lock = LockService.getScriptLock();
@@ -49,11 +52,35 @@ function runPaperTrader() {
   let holding = false;
   let fallbackModelId = CONFIG.MODEL;
   try {
-    // Fast-path exit on in-between flat minutes without hitting Supabase or Binance.
+    // Fast-path 1: flat between 5m boundaries (0 API calls).
     if (shouldSkipFlat(properties)) {
       console.log('Flat skip until ' + new Date(Number(properties.getProperty(FLAT_SKIP_KEY))).toISOString());
       return;
     }
+
+    // Fast-path 2: holding between 5m boundaries (0 Supabase calls, 1 Binance bookTicker call).
+    // If TP/SL fires here, fall through to live Supabase verification before writing any SELL.
+    let prefetchedBook = null;
+    const cachedHold = readHoldingState(properties);
+    if (cachedHold) {
+      const book = freshBookQuote(cachedHold.symbol);
+      const check = positionCheck(
+        {
+          sell_fee_rate: cachedHold.sellFeeRate,
+          take_profit_percent: cachedHold.tp,
+          stop_loss_percent: cachedHold.sl,
+        },
+        { asset: decimal(cachedHold.asset) },
+        { notional_usdt: cachedHold.entryUsdt, fill_price: cachedHold.entryPrice },
+        book.bid
+      );
+      if (!check.trigger) {
+        console.log(`${book.observedAt} ${cachedHold.symbol} HOLD (${check.netPnlPercent}% net, 1m cached check)`);
+        return;
+      }
+      prefetchedBook = book;
+    }
+
     const props = readSecrets();
     session = currentSession(props);
     if (!session) throw new Error('No paper-trading session exists');
@@ -80,10 +107,13 @@ function runPaperTrader() {
       if (!entry) throw new Error('No opening BUY run found for held position ' + symbol);
 
       if (inCurrentCandle) {
-        // Mid-5m check: 1 lightweight bookTicker call; only write to Supabase if TP/SL fires.
-        const book = freshBookQuote(symbol);
+        // Mid-5m check: reuse prefetched book quote if it matches the live held pair.
+        const book = prefetchedBook && prefetchedBook.symbol === symbol
+          ? prefetchedBook : freshBookQuote(symbol);
         const check = positionCheck(session, balances, entry, book.bid);
         if (!check.trigger) {
+          saveHoldingState(properties, session, symbol, formatDecimal(balances.asset),
+            entry.notional_usdt, entry.fill_price, latestCloseMs);
           console.log(`${book.observedAt} ${symbol} HOLD (${check.netPnlPercent}% net, 1m check)`);
           return;
         }
@@ -136,11 +166,18 @@ function runPaperTrader() {
         session, symbol, candleCloseAt, indicators, balances, entry, quote, fallbackModelId
       );
       insertRun(props, result);
-      if (result.asset_after === '0') setFlatSkipUntil(properties, Date.parse(candleCloseAt));
+      if (result.asset_after === '0') {
+        setFlatSkipUntil(properties, Date.parse(candleCloseAt));
+      } else {
+        saveHoldingState(properties, session, symbol, result.asset_after,
+          entry.notional_usdt, entry.fill_price, Date.parse(candleCloseAt));
+      }
       console.log(`${candleCloseAt} ${symbol} ${result.action}` +
         (result.indicators.exit_trigger ? ` (${result.indicators.exit_trigger})` : ' (holding)'));
       return;
     }
+
+    clearHoldingState(properties);
 
     // Flat branch: skip CoinGecko and Binance calls while the previously recorded 5m candle is still forming.
     if (inCurrentCandle) {
@@ -213,8 +250,12 @@ function runPaperTrader() {
     const result = buildRun(session, candleCloseAt, indicators, balances, answer, market);
     result.rotation = rotation;
     insertRun(props, result);
-    if (result.asset_after === '0') setFlatSkipUntil(properties, Date.parse(candleCloseAt));
-    else clearFlatSkipUntil(properties);
+    if (result.asset_after === '0') {
+      setFlatSkipUntil(properties, Date.parse(candleCloseAt));
+    } else {
+      saveHoldingState(properties, session, symbol, result.asset_after,
+        result.notional_usdt, result.fill_price, Date.parse(candleCloseAt));
+    }
     console.log(`${candleCloseAt} ${symbol} ${result.action}` +
       (result.skip_reason ? ` (${result.skip_reason})` : ''));
   } catch (error) {
@@ -249,6 +290,70 @@ function runPaperTrader() {
   } finally {
     lock.releaseLock();
   }
+}
+
+function shouldSkipFlat(properties) {
+  const until = Number(properties.getProperty(FLAT_SKIP_KEY));
+  const now = Date.now();
+  return Number.isFinite(until) && until > now && until - now <= candleIntervalMs(CONFIG.TIMEFRAME) + 5000;
+}
+
+function setFlatSkipUntil(properties, ms) {
+  clearHoldingState(properties);
+  if (Number.isFinite(ms) && ms > Date.now()) {
+    properties.setProperty(FLAT_SKIP_KEY, String(ms));
+  } else {
+    properties.deleteProperty(FLAT_SKIP_KEY);
+  }
+}
+
+function clearFlatSkipUntil(properties) {
+  properties.deleteProperty(FLAT_SKIP_KEY);
+}
+
+function readHoldingState(properties) {
+  const raw = properties.getProperty(HOLDING_STATE_KEY);
+  if (!raw) return null;
+  try {
+    const state = JSON.parse(raw);
+    const now = Date.now();
+    const until = Number(state && state.until);
+    if (!state || typeof state.symbol !== 'string' || !state.symbol.endsWith('USDT') ||
+        typeof state.asset !== 'string' || typeof state.entryUsdt !== 'string' ||
+        typeof state.entryPrice !== 'string' || typeof state.sellFeeRate !== 'string' ||
+        typeof state.tp !== 'string' || typeof state.sl !== 'string' ||
+        !Number.isFinite(until) || until <= now ||
+        until - now > candleIntervalMs(CONFIG.TIMEFRAME) + 5000) {
+      return null;
+    }
+    return state;
+  } catch (_) {
+    return null;
+  }
+}
+
+function saveHoldingState(properties, session, symbol, assetStr, entryUsdtStr, entryPriceStr, untilMs) {
+  clearFlatSkipUntil(properties);
+  if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
+    clearHoldingState(properties);
+    return;
+  }
+  const sellFeeRate = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
+    ? String(session.sell_fee_rate) : String(session.fee_rate);
+  properties.setProperty(HOLDING_STATE_KEY, JSON.stringify({
+    symbol: symbol,
+    asset: String(assetStr),
+    entryUsdt: String(entryUsdtStr),
+    entryPrice: String(entryPriceStr),
+    sellFeeRate: sellFeeRate,
+    tp: String(session.take_profit_percent),
+    sl: String(session.stop_loss_percent),
+    until: untilMs,
+  }));
+}
+
+function clearHoldingState(properties) {
+  properties.deleteProperty(HOLDING_STATE_KEY);
 }
 
 function readSecrets() {
@@ -544,6 +649,7 @@ function freshBookQuote(instrument) {
   const bid = decimal(book.bidPrice), ask = decimal(book.askPrice);
   if (bid <= ZERO || ask < bid) throw new Error('Bad Binance bid/ask price');
   return {
+    symbol: instrument,
     baseAsset: instrument.slice(0, -4),
     bid, ask,
     observedAt: new Date().toISOString(),

@@ -363,24 +363,33 @@ test('mid-5m holding check uses 1 bookTicker call on HOLD, exits immediately on 
   gas.freshBookQuote = () => {
     bookCalls++
     return {
-      baseAsset: 'ZEC', bid: gas.decimal(bid), ask: gas.decimal(bid),
+      symbol: 'ZECUSDT', baseAsset: 'ZEC', bid: gas.decimal(bid), ask: gas.decimal(bid),
       observedAt: new Date(gas.now).toISOString(),
     }
   }
   gas.freshMarkPrice = () => { markCalls++; return gas.decimal(bid) }
   gas.insertRun = (_props, row) => { inserts.push(row); latestRow = row }
 
-  // 12:01:30 -> +1.7961% net (< 2% TP) -> silent mid-5m HOLD (only bookTicker, no mark, no DB write)
+  // 12:01:30 -> +1.7961% net (< 2% TP) -> silent mid-5m HOLD, saves HOLDING_STATE for remaining minutes
   gas.runPaperTrader()
   assert.equal(bookCalls, 1)
   assert.equal(markCalls, 0)
   assert.equal(inserts.length, 0)
+  assert.equal(sessionReads, 1)
 
-  // 12:02:30 -> bid jumps to 512 (+2.1953% net >= 2% TP) -> instant 1m SELL with +1ms candle_close_at
+  // 12:02:00 -> still HOLD -> uses HOLDING_STATE fast-path with 0 Supabase reads and 1 bookTicker call
+  gas.now = Date.parse('2026-12-29T12:02:00Z')
+  gas.runPaperTrader()
+  assert.equal(bookCalls, 2)
+  assert.equal(markCalls, 0)
+  assert.equal(inserts.length, 0)
+  assert.equal(sessionReads, 1)
+
+  // 12:02:30 -> bid jumps to 512 (+2.1953% net >= 2% TP) -> re-verifies live Supabase, reuses book quote, sells!
   gas.now = Date.parse('2026-12-29T12:02:30Z')
   bid = '512'
   gas.runPaperTrader()
-  assert.equal(bookCalls, 2)
+  assert.equal(bookCalls, 3)
   assert.equal(markCalls, 1)
   assert.equal(inserts.length, 1)
   assert.equal(inserts[0].action, 'SELL')
@@ -389,6 +398,7 @@ test('mid-5m holding check uses 1 bookTicker call on HOLD, exits immediately on 
   assert.equal(inserts[0].quote_observed_at, '2026-12-29T12:02:30.000Z')
   assert.equal(inserts[0].indicators.candle_open_at, '2026-12-29T12:00:00.000Z')
   assert.equal(inserts[0].indicators.exit_trigger, 'take_profit')
+  assert.equal(gas.PropertiesService.getScriptProperties().getProperty('HOLDING_STATE'), null)
 
   // 12:03:30 -> now flat inside same 5m window -> FLAT_SKIP_UNTIL returns locally with 0 Supabase reads
   const readsBeforeSkip = sessionReads
@@ -399,6 +409,41 @@ test('mid-5m holding check uses 1 bookTicker call on HOLD, exits immediately on 
   // 12:05:30 -> next 5m candle opens -> wakes up flat and proceeds to rankGainers
   gas.now = Date.parse('2026-12-29T12:05:30Z')
   assert.throws(() => gas.runPaperTrader(), /Reached flat ranking/)
+})
+
+test('cached HOLDING_STATE TP trigger re-verifies live Supabase and cancels sell if TP was raised', () => {
+  const gas = sandbox()
+  gas.now = Date.parse('2026-12-29T12:02:00Z')
+  const props = gas.PropertiesService.getScriptProperties()
+  // Cached state still has old 2% TP, while live Supabase was raised to 5% TP.
+  gas.saveHoldingState(props,
+    { sell_fee_rate: '0.001', take_profit_percent: '0.02', stop_loss_percent: '0.02' },
+    'ZECUSDT', '0.999', '500', '500', Date.parse('2026-12-29T12:05:00Z'))
+  let inserts = 0, bookCalls = 0
+  gas.currentSession = () => ({
+    id: 'sess-1', timeframe: '5m', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    take_profit_percent: '0.05', stop_loss_percent: '0.02',
+  })
+  gas.latestRun = () => ({
+    symbol: 'ZECUSDT', model_id: 'google/gemini-decision-2-20261215',
+    cash_after: '500', asset_after: '0.999', candle_close_at: '2026-12-29T12:05:00Z',
+  })
+  gas.latestBuyRun = () => ({
+    notional_usdt: '500', fill_price: '500', quote_observed_at: '2026-12-29T12:00:05Z',
+  })
+  gas.freshBookQuote = () => {
+    bookCalls++
+    return {
+      symbol: 'ZECUSDT', baseAsset: 'ZEC', bid: gas.decimal('512'), ask: gas.decimal('512'),
+      observedAt: new Date(gas.now).toISOString(),
+    }
+  }
+  gas.insertRun = () => { inserts++ }
+
+  gas.runPaperTrader()
+  assert.equal(bookCalls, 1) // Reused prefetched quote; did not re-fetch bookTicker.
+  assert.equal(inserts, 0)   // Live 5% TP not reached -> did NOT sell!
+  assert.equal(JSON.parse(props.getProperty('HOLDING_STATE')).tp, '0.05') // Refreshed cache with new 5% TP.
 })
 
 test('mid-5m holding quote failure does not write an ERROR row and far-future FLAT_SKIP_UNTIL is ignored', () => {
