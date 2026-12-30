@@ -1,6 +1,7 @@
 // Paste into a standalone Google Apps Script project using the V8 runtime.
 // Script Properties: SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY.
-// Also set COINGECKO_DEMO_API_KEY. Manage the timer in the Apps Script Triggers panel.
+// Also set COINGECKO_DEMO_API_KEY. Manage a 1-minute trigger in the Apps Script Triggers panel
+// (5m flat entries, 1m holding TP/SL checks).
 const CONFIG = {
   TIMEFRAME: '5m',
   RANK_WINDOW: '8h',
@@ -14,10 +15,30 @@ const CONFIG = {
 // Constructor syntax also works with the Apps Script editor's parser.
 const SCALE = BigInt('1' + '0'.repeat(24));
 const ZERO = BigInt('0');
+const FLAT_SKIP_KEY = 'FLAT_SKIP_UNTIL';
+
+function shouldSkipFlat(properties) {
+  const until = Number(properties.getProperty(FLAT_SKIP_KEY));
+  const now = Date.now();
+  return Number.isFinite(until) && until > now && until - now <= candleIntervalMs(CONFIG.TIMEFRAME) + 5000;
+}
+
+function setFlatSkipUntil(properties, ms) {
+  if (Number.isFinite(ms) && ms > Date.now()) {
+    properties.setProperty(FLAT_SKIP_KEY, String(ms));
+  } else {
+    properties.deleteProperty(FLAT_SKIP_KEY);
+  }
+}
+
+function clearFlatSkipUntil(properties) {
+  properties.deleteProperty(FLAT_SKIP_KEY);
+}
 
 function runPaperTrader() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return;
+  const properties = PropertiesService.getScriptProperties();
   let session = null;
   let candleCloseAt = null;
   let indicators = {};
@@ -28,6 +49,11 @@ function runPaperTrader() {
   let holding = false;
   let fallbackModelId = CONFIG.MODEL;
   try {
+    // Fast-path exit on in-between flat minutes without hitting Supabase or Binance.
+    if (shouldSkipFlat(properties)) {
+      console.log('Flat skip until ' + new Date(Number(properties.getProperty(FLAT_SKIP_KEY))).toISOString());
+      return;
+    }
     const props = readSecrets();
     session = currentSession(props);
     if (!session) throw new Error('No paper-trading session exists');
@@ -42,18 +68,47 @@ function runPaperTrader() {
     if (latest && (!latest.symbol || !latest.symbol.endsWith('USDT'))) {
       throw new Error('Invalid active pair in latest run');
     }
-    // Skip CoinGecko and Binance calls while the previously recorded candle is still forming.
-    if (latest && Date.parse(latest.candle_close_at) > Date.now()) {
-      console.log('Already recorded this candle. Next interval starts ' + latest.candle_close_at);
-      return;
-    }
+    const latestCloseMs = latest ? Date.parse(latest.candle_close_at) : NaN;
+    const inCurrentCandle = Number.isFinite(latestCloseMs) && latestCloseMs > Date.now();
 
-    // Holding branch: lock the active pair, skip ranking and Gemini, check deterministic TP/SL.
+    // Holding branch: lock the active pair, skip ranking and Gemini, check deterministic TP/SL every 1m.
     if (balances.asset > ZERO) {
+      clearFlatSkipUntil(properties);
       holding = true;
       symbol = latest.symbol;
       const entry = latestBuyRun(props, session.id, symbol);
       if (!entry) throw new Error('No opening BUY run found for held position ' + symbol);
+
+      if (inCurrentCandle) {
+        // Mid-5m check: 1 lightweight bookTicker call; only write to Supabase if TP/SL fires.
+        const book = freshBookQuote(symbol);
+        const check = positionCheck(session, balances, entry, book.bid);
+        if (!check.trigger) {
+          console.log(`${book.observedAt} ${symbol} HOLD (${check.netPnlPercent}% net, 1m check)`);
+          return;
+        }
+        const mark = freshMarkPrice(symbol);
+        const quote = Object.assign({}, book, { mark: mark });
+        const interval = candleIntervalMs(CONFIG.TIMEFRAME);
+        const exitCloseMs = latestCloseMs + 1;
+        const exitCloseAt = new Date(exitCloseMs).toISOString();
+        const exitIndicators = {
+          snapshot_at: quote.observedAt,
+          candle_open_at: new Date(latestCloseMs - interval).toISOString(),
+          last_candle_is_closed: false,
+        };
+        const active = currentSession(props);
+        if (!active || active.id !== session.id) return;
+        const result = evaluatePosition(
+          session, symbol, exitCloseAt, exitIndicators, balances, entry, quote, fallbackModelId
+        );
+        insertRun(props, result);
+        setFlatSkipUntil(properties, exitCloseMs);
+        console.log(`${quote.observedAt} ${symbol} ${result.action} (${result.indicators.exit_trigger}, 1m exit)`);
+        return;
+      }
+
+      // 5m boundary while holding: always record a HOLD or SELL snapshot.
       let bar;
       try {
         bar = latestCandleTime(symbol);
@@ -66,7 +121,7 @@ function runPaperTrader() {
       } catch (error) {
         throw new Error('Could not load the latest Binance candle: ' + error.message);
       }
-      if (latest && Date.parse(latest.candle_close_at) >= Date.parse(candleCloseAt)) return;
+      if (latest && latestCloseMs >= Date.parse(candleCloseAt)) return;
 
       let quote;
       try {
@@ -81,8 +136,16 @@ function runPaperTrader() {
         session, symbol, candleCloseAt, indicators, balances, entry, quote, fallbackModelId
       );
       insertRun(props, result);
+      if (result.asset_after === '0') setFlatSkipUntil(properties, Date.parse(candleCloseAt));
       console.log(`${candleCloseAt} ${symbol} ${result.action}` +
         (result.indicators.exit_trigger ? ` (${result.indicators.exit_trigger})` : ' (holding)'));
+      return;
+    }
+
+    // Flat branch: skip CoinGecko and Binance calls while the previously recorded 5m candle is still forming.
+    if (inCurrentCandle) {
+      setFlatSkipUntil(properties, latestCloseMs);
+      console.log('Already recorded this candle. Next interval starts ' + latest.candle_close_at);
       return;
     }
 
@@ -150,6 +213,8 @@ function runPaperTrader() {
     const result = buildRun(session, candleCloseAt, indicators, balances, answer, market);
     result.rotation = rotation;
     insertRun(props, result);
+    if (result.asset_after === '0') setFlatSkipUntil(properties, Date.parse(candleCloseAt));
+    else clearFlatSkipUntil(properties);
     console.log(`${candleCloseAt} ${symbol} ${result.action}` +
       (result.skip_reason ? ` (${result.skip_reason})` : ''));
   } catch (error) {
@@ -174,6 +239,9 @@ function runPaperTrader() {
           cash_after: formatDecimal(balances.cash),
           asset_after: formatDecimal(balances.asset),
         });
+        if (!holding && balances.asset === ZERO) {
+          setFlatSkipUntil(properties, Date.parse(candleCloseAt));
+        }
       }
     }
     console.error(`Paper trader stopped: ${error.message}`);
@@ -467,32 +535,46 @@ function latestCandleTime(symbol) {
   throw new Error(`Latest ${CONFIG.TIMEFRAME} candle timestamp is unavailable`);
 }
 
-function freshQuote(instrument) {
+function freshBookQuote(instrument) {
   const pair = encodeURIComponent(instrument);
   const book = binanceJson(`/api/v3/ticker/bookTicker?symbol=${pair}`);
-  const last = binanceJson(`/api/v3/ticker/price?symbol=${pair}`);
-  if (book.symbol !== instrument || last.symbol !== instrument) {
-    throw new Error('Invalid or unavailable spot quote for ' + instrument);
+  if (book.symbol !== instrument) {
+    throw new Error('Invalid or unavailable spot book quote for ' + instrument);
   }
   const bid = decimal(book.bidPrice), ask = decimal(book.askPrice);
-  const mark = decimal(last.price);
-  if (bid <= ZERO || ask < bid || mark <= ZERO) throw new Error('Bad Binance price');
+  if (bid <= ZERO || ask < bid) throw new Error('Bad Binance bid/ask price');
   return {
     baseAsset: instrument.slice(0, -4),
-    bid, ask, mark,
+    bid, ask,
     observedAt: new Date().toISOString(),
   };
 }
 
-function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, market, modelId) {
+function freshMarkPrice(instrument) {
+  const pair = encodeURIComponent(instrument);
+  const last = binanceJson(`/api/v3/ticker/price?symbol=${pair}`);
+  if (last.symbol !== instrument) {
+    throw new Error('Invalid or unavailable spot mark price for ' + instrument);
+  }
+  const mark = decimal(last.price);
+  if (mark <= ZERO) throw new Error('Bad Binance mark price');
+  return mark;
+}
+
+function freshQuote(instrument) {
+  const book = freshBookQuote(instrument);
+  return Object.assign({}, book, { mark: freshMarkPrice(instrument) });
+}
+
+function positionCheck(session, balances, entry, bid) {
   const sellFeeRateStr = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
     ? session.sell_fee_rate : session.fee_rate;
   const sellFeeRate = decimal(sellFeeRateStr);
   const entryUsdt = decimal(entry.notional_usdt);
   const entryPrice = decimal(entry.fill_price);
   if (entryUsdt <= ZERO) throw new Error('Invalid entry cost for held position');
-  const grossProceeds = market.bid * balances.asset / SCALE;
-  if (grossProceeds <= ZERO) throw new Error('Invalid exit value for ' + symbol);
+  const grossProceeds = bid * balances.asset / SCALE;
+  if (grossProceeds <= ZERO) throw new Error('Invalid exit value for held position');
   const exitFee = grossProceeds * sellFeeRate / SCALE;
   const netProceeds = grossProceeds - exitFee;
   const netPnlUsdt = netProceeds - entryUsdt;
@@ -504,17 +586,24 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
   if (netPnlUsdt >= tpTargetUsdt) trigger = 'take_profit';
   else if (netPnlUsdt <= -slTargetUsdt) trigger = 'stop_loss';
   const netPnlPercent = r4(Number(netPnlUsdt * BigInt(1000000) / entryUsdt) / 10000);
+  return {
+    sellFeeRateStr, entryUsdt, entryPrice,
+    grossProceeds, exitFee, netProceeds, netPnlUsdt, netPnlPercent, trigger,
+  };
+}
 
+function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, market, modelId) {
+  const check = positionCheck(session, balances, entry, market.bid);
   const meta = Object.assign({}, indicators, {
     position_mode: 'holding',
-    entry_usdt: formatDecimal(entryUsdt),
-    entry_price: formatDecimal(entryPrice),
+    entry_usdt: formatDecimal(check.entryUsdt),
+    entry_price: formatDecimal(check.entryPrice),
     entry_at: entry.quote_observed_at || entry.candle_close_at,
     take_profit_percent: Number(session.take_profit_percent),
     stop_loss_percent: Number(session.stop_loss_percent),
-    net_pnl_usdt: formatSignedDecimal(netPnlUsdt),
-    net_pnl_percent: netPnlPercent,
-    exit_trigger: trigger,
+    net_pnl_usdt: formatSignedDecimal(check.netPnlUsdt),
+    net_pnl_percent: check.netPnlPercent,
+    exit_trigger: check.trigger,
   });
 
   const row = {
@@ -528,8 +617,8 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
     buy_probability: null,
     sell_probability: null,
     selected_signal: null,
-    action: trigger ? 'SELL' : 'HOLD',
-    trade_fraction: trigger ? '1' : null,
+    action: check.trigger ? 'SELL' : 'HOLD',
+    trade_fraction: check.trigger ? '1' : null,
     market: {
       bid_price: formatDecimal(market.bid),
       ask_price: formatDecimal(market.ask),
@@ -543,15 +632,15 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
     asset_after: formatDecimal(balances.asset),
   };
 
-  if (trigger) {
+  if (check.trigger) {
     // Paper-only full exit sells the exact held asset so buy-fee dust cannot keep the pair locked.
     row.fill_price = formatDecimal(market.bid);
     row.quantity_asset = formatDecimal(balances.asset);
-    row.notional_usdt = formatDecimal(grossProceeds);
+    row.notional_usdt = formatDecimal(check.grossProceeds);
     row.fee_asset = 'USDT';
-    row.fee_rate = sellFeeRateStr;
-    row.fee_amount = formatDecimal(exitFee);
-    row.cash_after = formatDecimal(balances.cash + grossProceeds - exitFee);
+    row.fee_rate = check.sellFeeRateStr;
+    row.fee_amount = formatDecimal(check.exitFee);
+    row.cash_after = formatDecimal(balances.cash + check.grossProceeds - check.exitFee);
     row.asset_after = '0';
   }
   return row;

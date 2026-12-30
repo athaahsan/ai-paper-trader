@@ -47,9 +47,10 @@ Paste [gas/Code.gs](gas/Code.gs) into a standalone Google Apps Script project (V
 | `OPENROUTER_API_KEY` | OpenRouter API key for the Decisions endpoint (`CONFIG.MODEL`). |
 | `COINGECKO_DEMO_API_KEY` | Free Demo API key from the [CoinGecko Developer Dashboard](https://www.coingecko.com/en/developers/dashboard) to avoid shared-IP HTTP 429 rate limits in GAS. |
 
-GAS also stores two internal keys in Script Properties automatically—leave them alone:
+GAS also stores three internal keys in Script Properties automatically—leave them alone:
 - `COINGECKO_TOP100_V3` — cached CoinGecko top-100 market-cap list excluding `CONFIG.EXCLUDED_CATEGORIES` (refreshed hourly).
 - `COINGECKO_RETRY_AT` — cooldown timestamp set if CoinGecko returns HTTP 429.
+- `FLAT_SKIP_UNTIL` — cached next `5m` boundary timestamp while flat so the 1-minute trigger returns locally in ~50ms with zero API calls on in-between minutes.
 
 ### 3. GAS Trigger (managed manually)
 
@@ -58,7 +59,7 @@ There is intentionally no trigger-management code in `Code.gs`. Configure it man
 - **Function:** `runPaperTrader`
 - **Event source:** Time-driven
 - **Type:** Minutes timer
-- **Interval:** Every **5 minutes** (matches `CONFIG.TIMEFRAME = '5m'`)
+- **Interval:** Every **1 minute** (`5m` entry evaluation while flat, `1m` TP/SL checks while holding)
 
 ---
 
@@ -113,9 +114,9 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 - **Wipe runs on the current session:** Pause the GAS trigger, delete rows from `ai_paper_trader_runs`, then re-enable the trigger.
 
 ### Quota & rate-limit notes
-- **GAS consumer limits:** 90 min/day total trigger runtime and 20,000 URL Fetch calls/day. At ~6 seconds per run, a 5-minute trigger uses ~29 min/day (safe); a 1-minute trigger would exceed the 90-minute daily limit.
+- **GAS consumer limits:** 90 min/day total trigger runtime and 20,000 URL Fetch calls/day. With the 1-minute trigger, flat runs cache `FLAT_SKIP_UNTIL` so in-between minutes return locally in ~50ms (~30 min/day, ~2,950 fetches), and holding runs do a lightweight 1-call `bookTicker` check (~26 min/day, ~6,900 fetches)—both comfortably under limits.
 - **CoinGecko Demo plan:** 10,000 calls/month. Caching the top-100 list and `CONFIG.EXCLUDED_CATEGORIES` (`stablecoins`, `tokenized-commodities`) together for 1 hour caps usage at ~2,232 calls/month (and less while holding, since holding runs skip CoinGecko).
-- **Duplicate-candle guard:** If two triggers jitter into the same candle window (or you run manually right before a trigger), GAS skips the candle download, Gemini call, and trading until the next candle opens.
+- **Duplicate-candle guard:** Flat entries run at most once per `5m` candle (`FLAT_SKIP_UNTIL` + Supabase `candle_close_at` check). Mid-`5m` holding checks stay silent on `HOLD` and write immediately on `TP`/`SL` using a `+1ms` `candle_close_at` offset.
 
 ---
 
@@ -134,8 +135,8 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 
 ### 3. Position lock & deterministic exit
 - While holding (`asset > 0`), pair rotation, CoinGecko ranking, extra buys, and Gemini inference are disabled.
-- Each `5m` run checks a fresh Binance bid price against the opening `BUY` run's USDT cost (`notional_usdt`), calculating exact **net PnL** after both `buy_fee_rate` (already deducted from held asset) and `sell_fee_rate` (`0.1%`).
-- When net PnL reaches `+take_profit_percent` (`+2%`) or `−stop_loss_percent` (`−2%`), GAS sells **100%** of the exact held asset at the fresh bid with zero leftover dust and unlocks the portfolio so the next run hunts the new `#1` gainer. Otherwise it records `HOLD` with live net PnL metadata.
+- Every `1m`, GAS checks a fresh Binance bid price against the opening `BUY` run's USDT cost (`notional_usdt`), calculating exact **net PnL** after both `buy_fee_rate` (already deducted from held asset) and `sell_fee_rate` (`0.1%`).
+- When net PnL reaches `+take_profit_percent` (`+2%`) or `−stop_loss_percent` (`−2%`), GAS sells **100%** of the exact held asset immediately at the fresh bid with zero leftover dust and unlocks the portfolio at the next `5m` candle. Otherwise, mid-`5m` checks stay quiet and `5m` boundaries record a `HOLD` snapshot with live net PnL metadata.
 
 ---
 

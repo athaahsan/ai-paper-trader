@@ -335,3 +335,95 @@ test('flat branch buys with 25%-50% sizing and buy_fee_rate', () => {
   assert.equal(row.asset_after, '2.495')
   assert.equal(row.cash_after, '750')
 })
+
+test('mid-5m holding check uses 1 bookTicker call on HOLD, exits immediately on TP, and skips flat minutes locally', () => {
+  const gas = sandbox()
+  gas.now = Date.parse('2026-12-29T12:01:30Z')
+  let sessionReads = 0, bookCalls = 0, markCalls = 0, inserts = []
+  let bid = '510'
+  let latestRow = {
+    symbol: 'ZECUSDT', model_id: 'google/gemini-decision-2-20261215',
+    cash_after: '500', asset_after: '0.999', candle_close_at: '2026-12-29T12:05:00Z',
+  }
+  gas.currentSession = () => {
+    sessionReads++
+    return {
+      id: 'sess-1', timeframe: '5m', initial_cash_usdt: '1000',
+      probability_threshold: '0.67', min_trade_fraction: '0.25', max_trade_fraction: '0.50',
+      minimum_trade_usdt: '5', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+      take_profit_percent: '0.02', stop_loss_percent: '0.02',
+    }
+  }
+  gas.latestRun = () => latestRow
+  gas.latestBuyRun = () => ({
+    notional_usdt: '500', fill_price: '500', quote_observed_at: '2026-12-29T12:00:05Z',
+  })
+  gas.latestCandleTime = () => { throw new Error('Should not fetch klines on mid-5m holding check') }
+  gas.rankGainers = () => { throw new Error('Reached flat ranking') }
+  gas.freshBookQuote = () => {
+    bookCalls++
+    return {
+      baseAsset: 'ZEC', bid: gas.decimal(bid), ask: gas.decimal(bid),
+      observedAt: new Date(gas.now).toISOString(),
+    }
+  }
+  gas.freshMarkPrice = () => { markCalls++; return gas.decimal(bid) }
+  gas.insertRun = (_props, row) => { inserts.push(row); latestRow = row }
+
+  // 12:01:30 -> +1.7961% net (< 2% TP) -> silent mid-5m HOLD (only bookTicker, no mark, no DB write)
+  gas.runPaperTrader()
+  assert.equal(bookCalls, 1)
+  assert.equal(markCalls, 0)
+  assert.equal(inserts.length, 0)
+
+  // 12:02:30 -> bid jumps to 512 (+2.1953% net >= 2% TP) -> instant 1m SELL with +1ms candle_close_at
+  gas.now = Date.parse('2026-12-29T12:02:30Z')
+  bid = '512'
+  gas.runPaperTrader()
+  assert.equal(bookCalls, 2)
+  assert.equal(markCalls, 1)
+  assert.equal(inserts.length, 1)
+  assert.equal(inserts[0].action, 'SELL')
+  assert.equal(inserts[0].asset_after, '0')
+  assert.equal(inserts[0].candle_close_at, '2026-12-29T12:05:00.001Z')
+  assert.equal(inserts[0].quote_observed_at, '2026-12-29T12:02:30.000Z')
+  assert.equal(inserts[0].indicators.candle_open_at, '2026-12-29T12:00:00.000Z')
+  assert.equal(inserts[0].indicators.exit_trigger, 'take_profit')
+
+  // 12:03:30 -> now flat inside same 5m window -> FLAT_SKIP_UNTIL returns locally with 0 Supabase reads
+  const readsBeforeSkip = sessionReads
+  gas.now = Date.parse('2026-12-29T12:03:30Z')
+  gas.runPaperTrader()
+  assert.equal(sessionReads, readsBeforeSkip)
+
+  // 12:05:30 -> next 5m candle opens -> wakes up flat and proceeds to rankGainers
+  gas.now = Date.parse('2026-12-29T12:05:30Z')
+  assert.throws(() => gas.runPaperTrader(), /Reached flat ranking/)
+})
+
+test('mid-5m holding quote failure does not write an ERROR row and far-future FLAT_SKIP_UNTIL is ignored', () => {
+  const gas = sandbox()
+  gas.now = Date.parse('2026-12-29T12:01:30Z')
+  const props = gas.PropertiesService.getScriptProperties()
+  // Corrupt far-future timestamp (> 5m away) must be ignored so the bot cannot get stuck.
+  props.setProperty('FLAT_SKIP_UNTIL', String(gas.now + 3600000))
+  assert.equal(gas.shouldSkipFlat(props), false)
+
+  let inserts = 0
+  gas.currentSession = () => ({
+    id: 'sess-1', timeframe: '5m', take_profit_percent: '0.02', stop_loss_percent: '0.02',
+    fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+  })
+  gas.latestRun = () => ({
+    symbol: 'ZECUSDT', model_id: 'google/gemini-decision-2-20261215',
+    cash_after: '500', asset_after: '0.999', candle_close_at: '2026-12-29T12:05:00Z',
+  })
+  gas.latestBuyRun = () => ({
+    notional_usdt: '500', fill_price: '500', quote_observed_at: '2026-12-29T12:00:05Z',
+  })
+  gas.freshBookQuote = () => { throw new Error('Remote API HTTP 418: IP banned') }
+  gas.insertRun = () => { inserts++ }
+
+  assert.throws(() => gas.runPaperTrader(), /HTTP 418/)
+  assert.equal(inserts, 0)
+})
