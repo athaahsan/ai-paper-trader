@@ -48,7 +48,7 @@ Paste [gas/Code.gs](gas/Code.gs) into a standalone Google Apps Script project (V
 | `COINGECKO_DEMO_API_KEY` | Free Demo API key from the [CoinGecko Developer Dashboard](https://www.coingecko.com/en/developers/dashboard) to avoid shared-IP HTTP 429 rate limits in GAS. |
 
 GAS also stores two internal keys in Script Properties automatically—leave them alone:
-- `COINGECKO_TOP100_V1` — cached CoinGecko top-100 market-cap list (refreshed hourly).
+- `COINGECKO_TOP100_V3` — cached CoinGecko top-100 market-cap list excluding `CONFIG.EXCLUDED_CATEGORIES` (refreshed hourly).
 - `COINGECKO_RETRY_AT` — cooldown timestamp set if CoinGecko returns HTTP 429.
 
 ### 3. GAS Trigger (managed manually)
@@ -114,7 +114,7 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 
 ### Quota & rate-limit notes
 - **GAS consumer limits:** 90 min/day total trigger runtime and 20,000 URL Fetch calls/day. At ~6 seconds per run, a 5-minute trigger uses ~29 min/day (safe); a 1-minute trigger would exceed the 90-minute daily limit.
-- **CoinGecko Demo plan:** 10,000 calls/month. Caching the top-100 list for 1 hour caps usage at ~744 calls/month regardless of trigger frequency.
+- **CoinGecko Demo plan:** 10,000 calls/month. Caching the top-100 list and `CONFIG.EXCLUDED_CATEGORIES` (`stablecoins`, `tokenized-commodities`) together for 1 hour caps usage at ~2,232 calls/month (and less while holding, since holding runs skip CoinGecko).
 - **Duplicate-candle guard:** If two triggers jitter into the same candle window (or you run manually right before a trigger), GAS skips the candle download, Gemini call, and trading until the next candle opens.
 
 ---
@@ -122,7 +122,7 @@ The dashboard reads `session.timeframe` automatically and resets the Market Char
 ## Trading mechanism
 
 ### 1. Pair selection when flat (100% USDT)
-- GAS caches [CoinGecko's top 100 by market cap](https://docs.coingecko.com/demo/reference/coins-markets) for 1 hour (including stablecoins).
+- GAS caches [CoinGecko's top 100 by market cap](https://docs.coingecko.com/demo/reference/coins-markets) for 1 hour and excludes fiat stablecoins (`stablecoins`) and gold/commodity tokens (`tokenized-commodities`) via `CONFIG.EXCLUDED_CATEGORIES`.
 - Each flat run matches uppercase symbols to active Binance Spot USDT pairs (`data-api.binance.vision`), ranks matches by Binance's rolling percentage change over `CONFIG.RANK_WINDOW` (`8h` via `/api/v3/ticker`), and selects the **#1** gainer.
 - If the #1 pair changed since the previous flat run, `rotation` records the zero-quantity pair switch without a sale.
 

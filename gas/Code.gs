@@ -4,6 +4,7 @@
 const CONFIG = {
   TIMEFRAME: '5m',
   RANK_WINDOW: '8h',
+  EXCLUDED_CATEGORIES: ['stablecoins', 'tokenized-commodities'],
   CAP_CACHE_MS: 60 * 60 * 1000,
   MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
   BINANCE_URL: 'https://data-api.binance.vision',
@@ -290,7 +291,7 @@ function insertRun(props, row) {
 
 function topMarketCaps(coinGeckoKey) {
   const properties = PropertiesService.getScriptProperties();
-  const cacheKey = 'COINGECKO_TOP100_V1';
+  const cacheKey = 'COINGECKO_TOP100_V3';
   const cooldownKey = 'COINGECKO_RETRY_AT';
   const now = Date.now();
   const saved = properties.getProperty(cacheKey);
@@ -298,7 +299,7 @@ function topMarketCaps(coinGeckoKey) {
     try {
       const { fetchedAt, coins } = JSON.parse(saved);
       if (Number.isFinite(fetchedAt) && fetchedAt <= now && now - fetchedAt < CONFIG.CAP_CACHE_MS) {
-        return validateMarketCaps(coins);
+        return validateFilteredCaps(coins);
       }
     } catch (_) {
       console.warn('Invalid stored CoinGecko list. Fetching a new one.');
@@ -308,12 +309,18 @@ function topMarketCaps(coinGeckoKey) {
   if (retryAt > now) {
     throw new Error('CoinGecko rate limit. Retry after ' + new Date(retryAt).toISOString());
   }
-  const url = 'https://api.coingecko.com/api/v3/coins/markets' +
+  const topUrl = 'https://api.coingecko.com/api/v3/coins/markets' +
     '?vs_currency=usd&order=market_cap_desc&per_page=100&page=1';
   const headers = { 'x-cg-demo-api-key': coinGeckoKey };
   let coins;
+  const excludedLists = [];
   try {
-    coins = requestJson(url, { headers });
+    coins = requestJson(topUrl, { headers });
+    for (const category of CONFIG.EXCLUDED_CATEGORIES) {
+      const url = 'https://api.coingecko.com/api/v3/coins/markets' +
+        `?vs_currency=usd&category=${encodeURIComponent(category)}&order=market_cap_desc&per_page=100&page=1`;
+      excludedLists.push({ category, list: requestJson(url, { headers }) });
+    }
   } catch (error) {
     // Do not spend trigger runtime sleeping or repeatedly retrying a 429.
     if (error.retryAt !== undefined) {
@@ -324,26 +331,63 @@ function topMarketCaps(coinGeckoKey) {
     }
     throw new Error('CoinGecko top 100 unavailable: ' + error.message);
   }
-  const ranks = validateMarketCaps(coins);
+  const excludedIds = new Set();
+  for (const item of excludedLists) {
+    for (const id of validateExcludedIds(item.list, item.category)) excludedIds.add(id);
+  }
+  const { ranks, compact } = validateMarketCaps(coins, excludedIds);
   // Keep only the two public fields we need, well below the property size limit.
-  const compact = coins.map(({ symbol, market_cap_rank }) => ({ symbol, market_cap_rank }));
   properties.setProperty(cacheKey, JSON.stringify({ fetchedAt: Date.now(), coins: compact }));
   if (retryAt) properties.deleteProperty(cooldownKey);
   return ranks;
 }
 
-function validateMarketCaps(coins) {
-  // A partial list could cause a false exit. Never widen to all Binance pairs.
+function validateExcludedIds(coins, category) {
+  if (!Array.isArray(coins) || !coins.length) {
+    throw new Error(`Incomplete CoinGecko ${category} list`);
+  }
+  const ids = new Set();
+  for (const coin of coins) {
+    if (!coin || typeof coin.id !== 'string' || !coin.id.trim()) {
+      throw new Error(`Invalid CoinGecko ${category} list`);
+    }
+    ids.add(coin.id.trim());
+  }
+  return ids;
+}
+
+function validateMarketCaps(coins, stableIds) {
+  // A partial list could cause a wrong selection. Never widen to all Binance pairs.
   if (!Array.isArray(coins) || coins.length !== 100) throw new Error('Incomplete CoinGecko top 100');
-  const ranks = new Set();
+  const seenRanks = new Set();
+  const compact = [];
+  for (const coin of coins) {
+    const rank = coin.market_cap_rank;
+    if (!Number.isInteger(rank) || rank < 1 || rank > 100 || seenRanks.has(rank) ||
+        typeof coin.symbol !== 'string' || !coin.symbol.trim() ||
+        typeof coin.id !== 'string' || !coin.id.trim()) {
+      throw new Error('Invalid CoinGecko top 100');
+    }
+    seenRanks.add(rank);
+    if (stableIds && stableIds.has(coin.id.trim())) continue;
+    compact.push({ symbol: coin.symbol.trim(), market_cap_rank: rank });
+  }
+  return { ranks: validateFilteredCaps(compact), compact };
+}
+
+function validateFilteredCaps(coins) {
+  if (!Array.isArray(coins) || coins.length < 3 || coins.length > 100) {
+    throw new Error('Invalid cached CoinGecko list');
+  }
+  const seenRanks = new Set();
   const byAsset = new Map();
   for (const coin of coins) {
     const rank = coin.market_cap_rank;
-    if (!Number.isInteger(rank) || rank < 1 || rank > 100 || ranks.has(rank) ||
+    if (!Number.isInteger(rank) || rank < 1 || rank > 100 || seenRanks.has(rank) ||
         typeof coin.symbol !== 'string' || !coin.symbol.trim()) {
       throw new Error('Invalid CoinGecko top 100');
     }
-    ranks.add(rank);
+    seenRanks.add(rank);
     const asset = coin.symbol.trim().toUpperCase();
     if (byAsset.has(asset)) throw new Error('Ambiguous CoinGecko ticker: ' + asset);
     byAsset.set(asset, rank);

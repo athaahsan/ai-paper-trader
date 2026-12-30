@@ -35,7 +35,7 @@ export function Strategy({ session, run }) {
   const windowLabel = rankingWindow(run) || '8h'
   const buyRange = min === null || max === null ? '25–50%' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
-    ['01', 'Pick #1 when flat', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (including stablecoins), ranks available Binance Spot USDT pairs by their rolling ${windowLabel} gain, and selects the current #1 leader.`],
+    ['01', 'Pick #1 when flat', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (excluding stablecoins and tokenized commodities), ranks available Binance Spot USDT pairs by their rolling ${windowLabel} gain, and selects the current #1 leader.`],
     ['02', 'Read the market', `Google Apps Script calculates technical indicators from ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles, including the current forming candle at capture time. At least 300 candles are required.`],
     ['03', 'Ask Gemini to enter', threshold === null ? 'Gemini receives only the technical indicators and decides whether to enter.' : `Gemini evaluates only the technical indicators (never the ranking) and returns buy and sell probabilities. A BUY must reach ${(threshold * 100).toFixed(0)}% confidence; otherwise the portfolio stays in USDT.`],
     ['04', 'Size one buy & lock pair', `A qualifying BUY spends ${buyRange} of available cash (scaled by confidence) at a fresh ask and deducts the buy fee. Once holding, pair rotation and extra buys are disabled until the position closes.`],

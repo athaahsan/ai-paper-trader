@@ -5,8 +5,13 @@ import vm from 'node:vm'
 
 const script = readFileSync(new URL('../gas/Code.gs', import.meta.url), 'utf8')
 const coins = Array.from({ length: 100 }, (_, i) => ({
-  market_cap_rank: i + 1, symbol: i === 3 ? 'usdc' : 'token' + (i + 1),
+  id: i === 3 ? 'usd-coin' : i === 50 ? 'pax-gold' : 'coin-' + (i + 1),
+  market_cap_rank: i + 1, symbol: i === 3 ? 'usdc' : i === 50 ? 'paxg' : 'token' + (i + 1),
 }))
+const excluded = {
+  stablecoins: [{ id: 'usd-coin', symbol: 'usdc' }, { id: 'tether', symbol: 'usdt' }],
+  'tokenized-commodities': [{ id: 'pax-gold', symbol: 'paxg' }, { id: 'tether-gold', symbol: 'xaut' }],
+}
 
 function sandbox() {
   const data = new Map([
@@ -28,16 +33,18 @@ function sandbox() {
   return gas
 }
 
-function rank(list) {
-  const changes = { TOKEN101: 90, USDC: 3, TOKEN100: 2, TOKEN1: 1, TOKEN2: -5 }
+function rank(list, categories = excluded) {
+  const changes = { TOKEN101: 90, USDC: 3, PAXG: 2.5, TOKEN100: 2, TOKEN1: 1, TOKEN2: -5 }
   const symbols = Object.keys(changes).map(baseAsset => ({
     baseAsset, symbol: baseAsset + 'USDT', quoteAsset: 'USDT', status: 'TRADING', isSpotTradingAllowed: true,
   }))
   const gas = sandbox()
   gas.requestJson = url => {
     if (url.startsWith('https://api.coingecko.com/')) {
-      assert.equal(new URL(url).searchParams.get('per_page'), '100')
-      return list
+      const parsed = new URL(url)
+      assert.equal(parsed.searchParams.get('per_page'), '100')
+      const category = parsed.searchParams.get('category')
+      return category ? categories[category] : list
     }
     if (url.includes('/exchangeInfo')) return { symbols }
     const parsed = new URL(url)
@@ -45,6 +52,8 @@ function rank(list) {
     assert.equal(parsed.searchParams.get('windowSize'), '8h')
     const requested = JSON.parse(parsed.searchParams.get('symbols'))
     assert.ok(!requested.includes('TOKEN101USDT'))
+    assert.ok(!requested.includes('USDCUSDT'))
+    assert.ok(!requested.includes('PAXGUSDT'))
     return requested.map(symbol => ({
       symbol, priceChangePercent: String(changes[symbol.slice(0, -4)]), quoteVolume: '1',
     }))
@@ -52,46 +61,52 @@ function rank(list) {
   return Array.from(gas.topGainers('demo'), item => ({ ...item }))
 }
 
-test('rank only matched top 100 pairs, including stablecoins and rank 100 regardless of volume', () => {
+test('rank only matched top 100 pairs, excluding stablecoins and tokenized commodities', () => {
   assert.deepEqual(rank(coins), [
-    { symbol: 'USDCUSDT', change_percent: 3, market_cap_rank: 4 },
     { symbol: 'TOKEN100USDT', change_percent: 2, market_cap_rank: 100 },
     { symbol: 'TOKEN1USDT', change_percent: 1, market_cap_rank: 1 },
+    { symbol: 'TOKEN2USDT', change_percent: -5, market_cap_rank: 2 },
   ])
 })
 
-test('stop on a partial or ambiguous market cap list instead of changing the trading pool', () => {
+test('stop on a partial, ambiguous, or missing excluded category list instead of widening the pool', () => {
   assert.throws(() => rank(coins.slice(1)), /Incomplete/)
   assert.throws(() => rank([...coins.slice(1), coins[1]]), /Invalid/)
-  assert.throws(() => rank([...coins.slice(1), { symbol: 'USDC', market_cap_rank: 1 }]), /Ambiguous/)
+  assert.throws(() => rank([...coins.slice(1), { id: 'dup', symbol: 'TOKEN2', market_cap_rank: 1 }]), /Ambiguous/)
+  assert.throws(() => rank(coins, { ...excluded, stablecoins: [] }), /Incomplete CoinGecko stablecoins list/)
+  assert.throws(() => rank(coins, { ...excluded, 'tokenized-commodities': [] }), /Incomplete CoinGecko tokenized-commodities list/)
 })
 
-test('cache validated ranks for an hour and respect Retry-After without using expired data', () => {
+test('cache validated filtered ranks for an hour and respect Retry-After without using expired data', () => {
   const gas = sandbox()
   let calls = 0
   gas.UrlFetchApp = { fetch(url, options) {
     calls++
     assert.equal(options.headers['x-cg-demo-api-key'], 'demo')
     assert.ok(!url.includes('demo'))
+    const category = new URL(url).searchParams.get('category')
     return {
-      getResponseCode: () => calls === 2 ? 429 : 200,
+      getResponseCode: () => calls === 4 ? 429 : 200,
       getHeaders: () => ({ 'Retry-After': '600' }),
-      getContentText: () => JSON.stringify(coins),
+      getContentText: () => JSON.stringify(category ? excluded[category] : coins),
     }
   } }
   const read = () => gas.topMarketCaps(gas.readSecrets().coinGeckoKey)
   for (let i = 0; i < 12; i++) {
-    assert.equal(read().get('USDC'), 4)
+    const map = read()
+    assert.equal(map.has('USDC'), false)
+    assert.equal(map.has('PAXG'), false)
+    assert.equal(map.get('TOKEN1'), 1)
     gas.now += 300000
   }
-  assert.equal(calls, 1)
+  assert.equal(calls, 3)
   assert.throws(read, /HTTP 429/)
   gas.now += 300000
   assert.throws(read, /rate limit/)
-  assert.equal(calls, 2)
+  assert.equal(calls, 4)
   gas.now += 300000
-  assert.equal(read().size, 100)
-  assert.equal(calls, 3)
+  assert.equal(read().size, 98)
+  assert.equal(calls, 7)
 })
 
 test('duplicate checks within the same 5m candle skip ranking and candle downloads until the next 5m interval', () => {
