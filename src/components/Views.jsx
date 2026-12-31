@@ -29,22 +29,34 @@ export function Strategy({ session, run }) {
   const threshold = number(session?.probability_threshold)
   const min = number(session?.min_trade_fraction), max = number(session?.max_trade_fraction)
   const tp = number(session?.take_profit_percent) ?? 0.02
+  const trail = number(session?.trailing_stop_percent) ?? 0
   const sl = number(session?.stop_loss_percent) ?? 0.02
   const tpLabel = amount(tp * 100, 2).replace(/\.?0+$/, '')
+  const trailLabel = amount(trail * 100, 2).replace(/\.?0+$/, '')
   const slLabel = amount(sl * 100, 2).replace(/\.?0+$/, '')
   const windowLabel = rankingWindow(run) || '8h'
   const buyRange = min === null || max === null ? '20–50%' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`
+  const thresholdLabel = threshold === null ? null : amount(threshold * 100, 2).replace(/\.?0+$/, '')
+  const exitSummary = trail > 0
+    ? `+${tpLabel}% arm (${trailLabel}% trail) / −${slLabel}% SL (net)`
+    : `+${tpLabel}% TP / −${slLabel}% SL (net)`
+  const exitTitle = trail > 0
+    ? `Trailing TP (+${tpLabel}% / ${trailLabel}% trail) & −${slLabel}% SL`
+    : `Deterministic exit (+${tpLabel}% / −${slLabel}%)`
+  const exitDescription = trail > 0
+    ? `Once net PnL hits +${tpLabel}%, a trailing stop arms ${trailLabel}% behind the peak so strong runners keep climbing while locking in gains. A fixed −${slLabel}% stop loss caps downside. Any exit sells 100% cleanly and unlocks the portfolio at the next ${session?.timeframe || '5m'} candle.`
+    : `The minute net PnL reaches +${tpLabel}% (Take Profit) or −${slLabel}% (Stop Loss), GAS sells 100% of the held position at the fresh bid with zero leftover dust and unlocks the portfolio at the next ${session?.timeframe || '5m'} candle.`
   const activePair = run?.symbol ? (baseAsset(run.symbol) ? `${baseAsset(run.symbol)} / USDT` : run.symbol) : 'Awaiting first run'
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
     ['01', 'Pick #1 when flat', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (excluding stablecoins and tokenized commodities), ranks available Binance Spot USDT pairs by their rolling ${windowLabel} gain, and selects the current #1 leader.`],
     ['02', 'Read the market', `Google Apps Script calculates technical indicators from ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles, including the current forming candle at capture time. At least 300 candles are required.`],
-    ['03', 'Ask Gemini to enter', threshold === null ? 'Gemini receives only the technical indicators and decides whether to enter.' : `Gemini evaluates only the technical indicators (never the ranking) and returns buy and sell probabilities. A BUY must reach ${(threshold * 100).toFixed(0)}% confidence; otherwise the portfolio stays in USDT.`],
+    ['03', 'Ask Gemini to enter', thresholdLabel === null ? 'Gemini receives only the technical indicators and decides whether to enter.' : `Gemini evaluates only the technical indicators (never the ranking) and returns buy and sell probabilities. A BUY must reach ${thresholdLabel}% confidence; otherwise the portfolio stays in USDT.`],
     ['04', 'Size one buy & lock pair', `A qualifying BUY spends ${buyRange} of available cash (scaled by confidence) at a fresh ask and deducts the buy fee. Once holding, pair rotation and extra buys are disabled until the position closes.`],
     ['05', 'Track net PnL every 1m', `While holding, GAS skips ranking and Gemini, checks a fresh Binance bid every 1m, and computes exact net PnL against the opening buy cost after both buy and sell fees (logging HOLD snapshots every ${session?.timeframe || '5m'}).`],
-    ['06', `Deterministic exit (+${tpLabel}% / −${slLabel}%)`, `The minute net PnL reaches +${tpLabel}% (Take Profit) or −${slLabel}% (Stop Loss), GAS sells 100% of the held position at the fresh bid with zero leftover dust and unlocks the portfolio at the next ${session?.timeframe || '5m'} candle.`],
+    ['06', exitTitle, exitDescription],
   ].map(([step, title, description]) => <div className="strategy-step" key={step}><span>{step}</span><div><h3>{title}</h3><p>{description}</p></div></div>)}</section>
   <section className="panel settings-card"><div className="panel-heading"><h2>Current session</h2><ShieldCheck size={16} /></div><dl>{[
-    ['Active pair', activePair], ['Timeframe', session?.timeframe ? `${session.timeframe} entries · 1m exits` : '—'], ['Buy size', min === null || max === null ? '—' : `${buyRange} of cash`], ['Sell size', '100% of holdings'], ['Exit targets', `+${tpLabel}% TP / −${slLabel}% SL (net)`], ['Fee rate', feeSummary(session)], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum buy', money(session?.minimum_trade_usdt)], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
+    ['Active pair', activePair], ['Timeframe', session?.timeframe ? `${session.timeframe} entries · 1m exits` : '—'], ['Buy confidence', thresholdLabel === null ? '—' : `>= ${thresholdLabel}%`], ['Buy size', min === null || max === null ? '—' : `${buyRange} of cash`], ['Sell size', '100% of holdings'], ['Exit targets', exitSummary], ['Fee rate', feeSummary(session)], ['Initial cash', money(session?.initial_cash_usdt)], ['Minimum buy', money(session?.minimum_trade_usdt)], ['Model', modelName(run?.model_id) || 'No recorded model'], ['Session started', session ? `${dateTime(session.started_at)} UTC` : '—'],
   ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl><p className="panel-footnote">Entry buys follow Binance quantity and notional limits. Deterministic exits sell 100% of the held balance cleanly.</p></section>
   <div className="strategy-note"><CircleHelp size={18} /><p>This is a public paper-trading portfolio. Trades are simulated and no real orders are placed. Performance includes recorded buy and sell fees. Portfolio values are in USDT. AI costs are tracked separately in USD.</p></div></div>
 }

@@ -16,32 +16,42 @@ export function Decision({ run, session, quote, now, onDetails }) {
   if (isHoldingRun(run)) {
     const info = run.action === 'HOLD' ? livePositionPnl(run, session, quote) : positionInfo(run, session)
     const tpPct = (info.takeProfitPercent ?? 0.02) * 100
+    const trailPct = (info.trailingStopPercent ?? 0) * 100
     const slPct = (info.stopLossPercent ?? 0.02) * 100
     const tpLabel = amount(tpPct, 2).replace(/\.?0+$/, '')
+    const trailLabel = amount(trailPct, 2).replace(/\.?0+$/, '')
     const slLabel = amount(slPct, 2).replace(/\.?0+$/, '')
     const pnl = info.netPnlPercent
-    const span = tpPct + slPct
+    const topPct = Math.max(tpPct, info.peakNetPnlPercent ?? 0, pnl ?? 0)
+    const span = topPct + slPct
     const zeroPos = span > 0 ? (slPct / span) * 100 : 50
     const clamped = pnl === null || span <= 0 ? zeroPos : Math.max(0, Math.min(100, ((pnl + slPct) / span) * 100))
     const fillLeft = Math.min(zeroPos, clamped)
     const fillWidth = Math.abs(clamped - zeroPos)
     const trigger = info.exitTrigger
-    const word = trigger === 'take_profit' ? 'TAKE PROFIT' : trigger === 'stop_loss' ? 'STOP LOSS' : 'HOLDING'
-    const wordClass = trigger === 'take_profit' ? 'buy' : trigger === 'stop_loss' ? 'sell' : ''
+    const word = trigger === 'take_profit' ? 'TAKE PROFIT' : trigger === 'stop_loss' ? 'STOP LOSS' : info.trailingArmed ? 'TRAILING' : 'HOLDING'
+    const wordClass = trigger === 'take_profit' || info.trailingArmed ? 'buy' : trigger === 'stop_loss' ? 'sell' : ''
     const pnlClass = pnl === null ? '' : pnl >= 0 ? 'positive' : 'negative'
     const text = trigger === 'take_profit'
-      ? `Take profit reached. Sold 100% of ${asset} holdings at ${percent(pnl)} net.`
+      ? `Take profit reached. Sold 100% of ${asset} holdings at ${percent(pnl)} net${info.peakNetPnlPercent !== null && trailPct > 0 ? ` (peak ${percent(info.peakNetPnlPercent)})` : ''}.`
       : trigger === 'stop_loss'
         ? `Stop loss reached. Sold 100% of ${asset} holdings at ${percent(pnl)} net.`
-        : `Pair locked while holding. Auto-sells 100% at +${tpLabel}% TP or −${slLabel}% SL (net).`
+        : info.trailingArmed
+          ? `Trailing TP armed (peak ${percent(info.peakNetPnlPercent)}). Auto-sells 100% if net PnL drops to ${percent(info.trailingFloorPercent)}.`
+          : trailPct > 0
+            ? `Pair locked while holding. Arms ${trailLabel}% trailing stop at +${tpLabel}% TP, or exits at −${slLabel}% SL (net).`
+            : `Pair locked while holding. Auto-sells 100% at +${tpLabel}% TP or −${slLabel}% SL (net).`
+    const rightLabel = info.trailingArmed && info.trailingFloorPercent !== null
+      ? `Floor ${percent(info.trailingFloorPercent)}`
+      : trailPct > 0 ? `Arm +${tpLabel}%` : `TP +${tpLabel}%`
     return <section className="panel decision-panel">
       <div className="panel-heading"><h2><Zap size={17} /> Latest decision</h2><span className={`tiny-dot ${old || !run ? 'muted-dot' : ''}`} /></div>
       <div className="decision-main">
         <div>
-          <span className="eyebrow">{trigger ? 'RULE EXIT' : 'POSITION MONITOR'} · {asset}</span>
+          <span className="eyebrow">{trigger ? 'RULE EXIT' : info.trailingArmed ? 'TRAILING ARMED' : 'POSITION MONITOR'} · {asset}</span>
           <div className={`decision-word ${wordClass}`}>
             {word}
-            {trigger === 'take_profit' ? <ArrowUpRight size={26} /> : trigger === 'stop_loss' ? <ArrowDownLeft size={26} /> : null}
+            {trigger === 'take_profit' || info.trailingArmed ? <ArrowUpRight size={26} /> : trigger === 'stop_loss' ? <ArrowDownLeft size={26} /> : null}
           </div>
         </div>
         <div className={`decision-confidence ${pnlClass}`}>
@@ -51,7 +61,7 @@ export function Decision({ run, session, quote, now, onDetails }) {
       </div>
       <div className="confidence-bars">
         <div className="confidence-row">
-          <div><span className="negative">SL −{slLabel}%</span><span className="muted">Entry {unitPrice(info.entryPrice)}</span><span className="positive">TP +{tpLabel}%</span></div>
+          <div><span className="negative">SL −{slLabel}%</span><span className="muted">Entry {unitPrice(info.entryPrice)}</span><span className="positive">{rightLabel}</span></div>
           <div className="confidence-track pnl-track">
             <span className={pnl !== null && pnl < 0 ? 'sell' : 'buy'} style={{ left: `${fillLeft}%`, width: `${fillWidth}%` }} />
             <i style={{ left: `${zeroPos}%` }} />
@@ -60,7 +70,9 @@ export function Decision({ run, session, quote, now, onDetails }) {
       </div>
       <div className="threshold-note">
         <span className="threshold-mark" />
-        {info.entryUsdt !== null ? `Position cost ${money(info.entryUsdt)} · Gemini skipped while holding` : 'Deterministic exit monitor · Gemini skipped'}
+        {info.trailingArmed
+          ? `Peak ${percent(info.peakNetPnlPercent)} · Floor ${percent(info.trailingFloorPercent)} · ${trailLabel}% trail`
+          : info.entryUsdt !== null ? `Position cost ${money(info.entryUsdt)} · Gemini skipped while holding` : 'Deterministic exit monitor · Gemini skipped'}
       </div>
       <div className="decision-result"><div><span className="muted">Outcome</span><Badge action={run?.action} /></div><p>{text}</p></div>
       <button className="decision-footer" onClick={() => run && onDetails(run)} disabled={!run}><span><Clock3 size={13} />{age(runTime(run), now)}{old ? ' · Awaiting update' : ''}</span><ArrowRight size={15} /></button>
@@ -109,15 +121,17 @@ function exportRuns(runs) {
     'sell_probability', 'fill_price', 'quantity_asset', 'notional_usdt', 'fee_asset', 'fee_amount',
     'fee_equivalent_usdt', 'openrouter_cost_usd', 'cash_before', 'asset_before', 'cash_after', 'asset_after',
     'mark_price', 'model_id', 'skip_reason', 'error_code', ...rotationFields.map(key => 'rotation_' + key),
-    'position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent', 'exit_trigger',
-    'take_profit_percent', 'stop_loss_percent',
+    'position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent', 'peak_net_pnl_percent',
+    'trailing_armed', 'trailing_floor_percent', 'exit_trigger',
+    'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent',
     'top_gainers_window', 'switch_lead_threshold', 'leader_relative_lead', 'active_pair_rank', 'top_gainers']
   const text = [fields.join(','), ...runs.map(run => {
     const record = { ...run, decision_at: runTime(run), snapshot_at: run.indicators?.snapshot_at,
       candle_open_at: run.indicators?.candle_open_at, last_candle_is_closed: run.indicators?.last_candle_is_closed }
     for (const key of rotationFields) record['rotation_' + key] = run.rotation?.[key]
     for (const key of ['position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent',
-      'exit_trigger', 'take_profit_percent', 'stop_loss_percent']) record[key] = run.indicators?.[key]
+      'peak_net_pnl_percent', 'trailing_armed', 'trailing_floor_percent',
+      'exit_trigger', 'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent']) record[key] = run.indicators?.[key]
     record.top_gainers_window = rankingWindow(run)
     record.switch_lead_threshold = switchLeadThreshold(run)
     record.leader_relative_lead = relativeLead(run)

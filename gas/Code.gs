@@ -10,17 +10,19 @@
 //   COINGECKO_RETRY_AT  - HTTP 429 cooldown timestamp for CoinGecko.
 //   FLAT_SKIP_UNTIL     - epoch ms of current 5m candle end while flat; lets 1m triggers exit
 //                         locally in ~0.8s with 0 API calls on the 4 in-between minutes.
-//   HOLDING_STATE       - JSON snapshot of the open position until the current 5m candle end;
-//                         lets 1m triggers check Binance bookTicker with 0 Supabase calls on
-//                         quiet mid-5m minutes. Any TP/SL trigger ALWAYS re-verifies against
-//                         live Supabase before writing a SELL. Both caches auto-expire every 5m.
+//   HOLDING_STATE       - JSON snapshot of the open position (including peakNetPnlUsdt for
+//                         trailing TP) until the current 5m candle end; lets 1m triggers check
+//                         Binance bookTicker with 0 Supabase calls on quiet mid-5m minutes. Any
+//                         TP/SL trigger ALWAYS re-verifies against live Supabase before writing
+//                         a SELL. Both caches auto-expire every 5m (peak survives 5m rollover).
 //
 // Trigger & execution architecture (set manually in Apps Script -> Triggers: Every 1 minute):
 //   - Flat (asset == 0): evaluates #1 8h gainer + Gemini once per 5m candle (in-between 4 mins
 //     return via FLAT_SKIP_UNTIL).
 //   - Holding (asset > 0): pair is locked (no rotation, no Gemini). Checks net PnL against
-//     +TP / -SL every 1m. Quiet mid-5m checks do not write DB rows; 5m boundaries always log a
-//     HOLD/SELL snapshot. Mid-5m TP/SL exits write immediately with candle_close_at = prev + 1ms
+//     +TP (or trailing TP once armed when trailing_stop_percent > 0) and -SL every 1m. Quiet
+//     mid-5m checks do not write DB rows (peak highs update HOLDING_STATE locally); 5m boundaries
+//     always log a HOLD/SELL snapshot. Mid-5m exits write immediately with candle_close_at = prev + 1ms
 //     so they stay unique, sort strictly newest, and wait for the next 5m bar to hunt #1 again.
 const CONFIG = {
   TIMEFRAME: '5m',
@@ -64,18 +66,27 @@ function runPaperTrader() {
     const cachedHold = readHoldingState(properties);
     if (cachedHold) {
       const book = freshBookQuote(cachedHold.symbol);
+      const cachedPeak = cachedHold.peakNetPnlUsdt !== null && cachedHold.peakNetPnlUsdt !== undefined
+        ? signedDecimal(cachedHold.peakNetPnlUsdt) : null;
       const check = positionCheck(
         {
           sell_fee_rate: cachedHold.sellFeeRate,
           take_profit_percent: cachedHold.tp,
+          trailing_stop_percent: cachedHold.trail,
           stop_loss_percent: cachedHold.sl,
         },
         { asset: decimal(cachedHold.asset) },
         { notional_usdt: cachedHold.entryUsdt, fill_price: cachedHold.entryPrice },
-        book.bid
+        book.bid,
+        cachedPeak
       );
       if (!check.trigger) {
-        console.log(`${book.observedAt} ${cachedHold.symbol} HOLD (${check.netPnlPercent}% net, 1m cached check)`);
+        if (cachedPeak === null || check.peakNetPnlUsdt > cachedPeak) {
+          updateHoldingPeak(properties, cachedHold, formatSignedDecimal(check.peakNetPnlUsdt));
+        }
+        const trailNote = check.trailingArmed
+          ? `, trailing armed peak ${check.peakNetPnlPercent}% / floor ${check.trailingFloorPercent}%` : '';
+        console.log(`${book.observedAt} ${cachedHold.symbol} HOLD (${check.netPnlPercent}% net${trailNote}, 1m cached check)`);
         return;
       }
       prefetchedBook = book;
@@ -105,15 +116,17 @@ function runPaperTrader() {
       symbol = latest.symbol;
       const entry = latestBuyRun(props, session.id, symbol);
       if (!entry) throw new Error('No opening BUY run found for held position ' + symbol);
+      const entryAt = entry.quote_observed_at || entry.candle_close_at;
+      const prevPeak = resolvePeakNetPnl(properties, session.id, symbol, entryAt, latest);
 
       if (inCurrentCandle) {
         // Mid-5m check: reuse prefetched book quote if it matches the live held pair.
         const book = prefetchedBook && prefetchedBook.symbol === symbol
           ? prefetchedBook : freshBookQuote(symbol);
-        const check = positionCheck(session, balances, entry, book.bid);
+        const check = positionCheck(session, balances, entry, book.bid, prevPeak);
         if (!check.trigger) {
-          saveHoldingState(properties, session, symbol, formatDecimal(balances.asset),
-            entry.notional_usdt, entry.fill_price, latestCloseMs);
+          saveHoldingState(properties, session, symbol, entryAt, formatDecimal(balances.asset),
+            entry.notional_usdt, entry.fill_price, formatSignedDecimal(check.peakNetPnlUsdt), latestCloseMs);
           console.log(`${book.observedAt} ${symbol} HOLD (${check.netPnlPercent}% net, 1m check)`);
           return;
         }
@@ -130,7 +143,7 @@ function runPaperTrader() {
         const active = currentSession(props);
         if (!active || active.id !== session.id) return;
         const result = evaluatePosition(
-          session, symbol, exitCloseAt, exitIndicators, balances, entry, quote, fallbackModelId
+          session, symbol, exitCloseAt, exitIndicators, balances, entry, quote, fallbackModelId, prevPeak
         );
         insertRun(props, result);
         setFlatSkipUntil(properties, exitCloseMs);
@@ -163,14 +176,14 @@ function runPaperTrader() {
       if (!active || active.id !== session.id) return;
 
       const result = evaluatePosition(
-        session, symbol, candleCloseAt, indicators, balances, entry, quote, fallbackModelId
+        session, symbol, candleCloseAt, indicators, balances, entry, quote, fallbackModelId, prevPeak
       );
       insertRun(props, result);
       if (result.asset_after === '0') {
         setFlatSkipUntil(properties, Date.parse(candleCloseAt));
       } else {
-        saveHoldingState(properties, session, symbol, result.asset_after,
-          entry.notional_usdt, entry.fill_price, Date.parse(candleCloseAt));
+        saveHoldingState(properties, session, symbol, entryAt, result.asset_after,
+          entry.notional_usdt, entry.fill_price, result.indicators.peak_net_pnl_usdt, Date.parse(candleCloseAt));
       }
       console.log(`${candleCloseAt} ${symbol} ${result.action}` +
         (result.indicators.exit_trigger ? ` (${result.indicators.exit_trigger})` : ' (holding)'));
@@ -211,6 +224,7 @@ function runPaperTrader() {
         top_gainers_window: CONFIG.RANK_WINDOW,
         position_mode: 'flat',
         take_profit_percent: Number(session.take_profit_percent),
+        trailing_stop_percent: Number(session.trailing_stop_percent || 0),
         stop_loss_percent: Number(session.stop_loss_percent),
         snapshot_at: new Date(snapshot.observedAt).toISOString(),
         candle_open_at: new Date(last.openTime).toISOString(),
@@ -253,8 +267,9 @@ function runPaperTrader() {
     if (result.asset_after === '0') {
       setFlatSkipUntil(properties, Date.parse(candleCloseAt));
     } else {
-      saveHoldingState(properties, session, symbol, result.asset_after,
-        result.notional_usdt, result.fill_price, Date.parse(candleCloseAt));
+      const entryAt = result.quote_observed_at || result.candle_close_at;
+      saveHoldingState(properties, session, symbol, entryAt, result.asset_after,
+        result.notional_usdt, result.fill_price, null, Date.parse(candleCloseAt));
     }
     console.log(`${candleCloseAt} ${symbol} ${result.action}` +
       (result.skip_reason ? ` (${result.skip_reason})` : ''));
@@ -318,10 +333,13 @@ function readHoldingState(properties) {
     const state = JSON.parse(raw);
     const now = Date.now();
     const until = Number(state && state.until);
-    if (!state || typeof state.symbol !== 'string' || !state.symbol.endsWith('USDT') ||
+    if (!state || typeof state.sessionId !== 'string' ||
+        typeof state.symbol !== 'string' || !state.symbol.endsWith('USDT') ||
+        typeof state.entryAt !== 'string' ||
         typeof state.asset !== 'string' || typeof state.entryUsdt !== 'string' ||
         typeof state.entryPrice !== 'string' || typeof state.sellFeeRate !== 'string' ||
         typeof state.tp !== 'string' || typeof state.sl !== 'string' ||
+        typeof state.trail !== 'string' ||
         !Number.isFinite(until) || until <= now ||
         until - now > candleIntervalMs(CONFIG.TIMEFRAME) + 5000) {
       return null;
@@ -332,7 +350,35 @@ function readHoldingState(properties) {
   }
 }
 
-function saveHoldingState(properties, session, symbol, assetStr, entryUsdtStr, entryPriceStr, untilMs) {
+// Preserves mid-5m trailing peaks across the 5m cache rollover for the exact same trade.
+function readCachedPeak(properties, sessionId, symbol, entryAt) {
+  const raw = properties.getProperty(HOLDING_STATE_KEY);
+  if (!raw) return null;
+  try {
+    const state = JSON.parse(raw);
+    if (state && state.sessionId === sessionId && state.symbol === symbol &&
+        state.entryAt === entryAt && typeof state.peakNetPnlUsdt === 'string') {
+      return signedDecimal(state.peakNetPnlUsdt);
+    }
+  } catch (_) {
+    return null;
+  }
+  return null;
+}
+
+function resolvePeakNetPnl(properties, sessionId, symbol, entryAt, latest) {
+  const cachedPeak = readCachedPeak(properties, sessionId, symbol, entryAt);
+  let dbPeak = null;
+  if (latest && latest.action === 'HOLD' && latest.symbol === symbol &&
+      latest.entry_at === entryAt && typeof latest.peak_net_pnl_usdt === 'string') {
+    try { dbPeak = signedDecimal(latest.peak_net_pnl_usdt); } catch (_) { dbPeak = null; }
+  }
+  if (cachedPeak === null) return dbPeak;
+  if (dbPeak === null) return cachedPeak;
+  return maxBig(cachedPeak, dbPeak);
+}
+
+function saveHoldingState(properties, session, symbol, entryAt, assetStr, entryUsdtStr, entryPriceStr, peakNetPnlStr, untilMs) {
   clearFlatSkipUntil(properties);
   if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
     clearHoldingState(properties);
@@ -340,16 +386,28 @@ function saveHoldingState(properties, session, symbol, assetStr, entryUsdtStr, e
   }
   const sellFeeRate = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
     ? String(session.sell_fee_rate) : String(session.fee_rate);
+  const trail = session.trailing_stop_percent !== undefined && session.trailing_stop_percent !== null
+    ? String(session.trailing_stop_percent) : '0';
   properties.setProperty(HOLDING_STATE_KEY, JSON.stringify({
+    sessionId: String(session.id),
     symbol: symbol,
+    entryAt: String(entryAt),
     asset: String(assetStr),
     entryUsdt: String(entryUsdtStr),
     entryPrice: String(entryPriceStr),
     sellFeeRate: sellFeeRate,
     tp: String(session.take_profit_percent),
+    trail: trail,
     sl: String(session.stop_loss_percent),
+    peakNetPnlUsdt: peakNetPnlStr === null || peakNetPnlStr === undefined ? null : String(peakNetPnlStr),
     until: untilMs,
   }));
+}
+
+function updateHoldingPeak(properties, state, peakNetPnlStr) {
+  properties.setProperty(HOLDING_STATE_KEY, JSON.stringify(
+    Object.assign({}, state, { peakNetPnlUsdt: String(peakNetPnlStr) })
+  ));
 }
 
 function clearHoldingState(properties) {
@@ -427,15 +485,17 @@ function currentSession(props) {
   const select = 'id,timeframe,initial_cash_usdt::text,' +
     'probability_threshold::text,min_trade_fraction::text,max_trade_fraction::text,' +
     'minimum_trade_usdt::text,fee_rate::text,buy_fee_rate::text,sell_fee_rate::text,' +
-    'take_profit_percent::text,stop_loss_percent::text';
+    'take_profit_percent::text,trailing_stop_percent::text,stop_loss_percent::text';
   const rows = supabaseRequest(props, 'ai_paper_trader_sessions',
     `?select=${encodeURIComponent(select)}&order=started_at.desc,id.desc&limit=1`);
   return rows[0] || null;
 }
 
 function latestRun(props, sessionId) {
+  const select = 'candle_close_at,symbol,action,model_id,cash_after::text,asset_after::text,' +
+    'peak_net_pnl_usdt:indicators->>peak_net_pnl_usdt,entry_at:indicators->>entry_at';
   const rows = supabaseRequest(props, 'ai_paper_trader_runs',
-    `?select=candle_close_at,symbol,model_id,cash_after::text,asset_after::text&session_id=eq.${sessionId}` +
+    `?select=${encodeURIComponent(select)}&session_id=eq.${sessionId}` +
     '&order=candle_close_at.desc&limit=1');
   return rows[0] || null;
 }
@@ -672,7 +732,7 @@ function freshQuote(instrument) {
   return Object.assign({}, book, { mark: freshMarkPrice(instrument) });
 }
 
-function positionCheck(session, balances, entry, bid) {
+function positionCheck(session, balances, entry, bid, prevPeakUsdt) {
   const sellFeeRateStr = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
     ? session.sell_fee_rate : session.fee_rate;
   const sellFeeRate = decimal(sellFeeRateStr);
@@ -686,29 +746,58 @@ function positionCheck(session, balances, entry, bid) {
   const netPnlUsdt = netProceeds - entryUsdt;
   const tpRate = decimal(session.take_profit_percent);
   const slRate = decimal(session.stop_loss_percent);
+  const trailRateStr = session.trailing_stop_percent !== undefined && session.trailing_stop_percent !== null
+    ? session.trailing_stop_percent : '0';
+  const trailRate = decimal(trailRateStr);
   const tpTargetUsdt = entryUsdt * tpRate / SCALE;
   const slTargetUsdt = entryUsdt * slRate / SCALE;
+  const peakNetPnlUsdt = prevPeakUsdt !== null && prevPeakUsdt !== undefined && prevPeakUsdt > netPnlUsdt
+    ? prevPeakUsdt : netPnlUsdt;
+  const trailingEnabled = trailRate > ZERO;
+  const trailingArmed = trailingEnabled && peakNetPnlUsdt >= tpTargetUsdt;
+  let trailingFloorUsdt = null;
   let trigger = null;
-  if (netPnlUsdt >= tpTargetUsdt) trigger = 'take_profit';
-  else if (netPnlUsdt <= -slTargetUsdt) trigger = 'stop_loss';
-  const netPnlPercent = r4(Number(netPnlUsdt * BigInt(1000000) / entryUsdt) / 10000);
+  if (!trailingEnabled) {
+    if (netPnlUsdt >= tpTargetUsdt) trigger = 'take_profit';
+    else if (netPnlUsdt <= -slTargetUsdt) trigger = 'stop_loss';
+  } else if (trailingArmed) {
+    trailingFloorUsdt = peakNetPnlUsdt - entryUsdt * trailRate / SCALE;
+    if (netPnlUsdt <= trailingFloorUsdt) {
+      trigger = netPnlUsdt >= ZERO ? 'take_profit' : 'stop_loss';
+    }
+  } else if (netPnlUsdt <= -slTargetUsdt) {
+    trigger = 'stop_loss';
+  }
+  const pctOfEntry = usdt => r4(Number(usdt * BigInt(1000000) / entryUsdt) / 10000);
+  const netPnlPercent = pctOfEntry(netPnlUsdt);
+  const peakNetPnlPercent = pctOfEntry(peakNetPnlUsdt);
+  const trailingFloorPercent = trailingFloorUsdt === null ? null : pctOfEntry(trailingFloorUsdt);
   return {
     sellFeeRateStr, entryUsdt, entryPrice,
-    grossProceeds, exitFee, netProceeds, netPnlUsdt, netPnlPercent, trigger,
+    grossProceeds, exitFee, netProceeds,
+    netPnlUsdt, netPnlPercent,
+    peakNetPnlUsdt, peakNetPnlPercent,
+    trailingArmed, trailingFloorUsdt, trailingFloorPercent,
+    trailRateStr, trigger,
   };
 }
 
-function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, market, modelId) {
-  const check = positionCheck(session, balances, entry, market.bid);
+function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, market, modelId, prevPeakUsdt) {
+  const check = positionCheck(session, balances, entry, market.bid, prevPeakUsdt);
   const meta = Object.assign({}, indicators, {
     position_mode: 'holding',
     entry_usdt: formatDecimal(check.entryUsdt),
     entry_price: formatDecimal(check.entryPrice),
     entry_at: entry.quote_observed_at || entry.candle_close_at,
     take_profit_percent: Number(session.take_profit_percent),
+    trailing_stop_percent: Number(check.trailRateStr),
     stop_loss_percent: Number(session.stop_loss_percent),
     net_pnl_usdt: formatSignedDecimal(check.netPnlUsdt),
     net_pnl_percent: check.netPnlPercent,
+    peak_net_pnl_usdt: formatSignedDecimal(check.peakNetPnlUsdt),
+    peak_net_pnl_percent: check.peakNetPnlPercent,
+    trailing_armed: check.trailingArmed,
+    trailing_floor_percent: check.trailingFloorPercent,
     exit_trigger: check.trigger,
   });
 
@@ -1194,6 +1283,12 @@ function buildRun(session, candleCloseAt, indicators, balances, answer, market) 
 
 function formatSignedDecimal(value) {
   return value < ZERO ? '-' + formatDecimal(-value) : formatDecimal(value);
+}
+
+function signedDecimal(value) {
+  const text = String(value).trim();
+  if (text.startsWith('-')) return -decimal(text.slice(1));
+  return decimal(text);
 }
 
 function decimal(value) {

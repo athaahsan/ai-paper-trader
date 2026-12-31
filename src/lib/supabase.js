@@ -19,5 +19,22 @@ export const supabase = configurationError ? null : createClient(url, key, {
   auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
 })
 
+let adminClient = null
+export function getAdminSupabase() {
+  if (configurationError) return null
+  if (!adminClient) {
+    adminClient = createClient(url, key, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false,
+        storageKey: 'trading-lab-admin-auth',
+      },
+    })
+  }
+  return adminClient
+}
+
 export const SESSION_TABLE = 'ai_paper_trader_sessions'
 export const RUN_TABLE = 'ai_paper_trader_runs'
+export const ADMIN_TABLE = 'ai_paper_trader_admins'

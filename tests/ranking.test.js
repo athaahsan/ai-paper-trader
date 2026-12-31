@@ -417,8 +417,8 @@ test('cached HOLDING_STATE TP trigger re-verifies live Supabase and cancels sell
   const props = gas.PropertiesService.getScriptProperties()
   // Cached state still has old 2% TP, while live Supabase was raised to 5% TP.
   gas.saveHoldingState(props,
-    { sell_fee_rate: '0.001', take_profit_percent: '0.02', stop_loss_percent: '0.02' },
-    'ZECUSDT', '0.999', '500', '500', Date.parse('2026-12-29T12:05:00Z'))
+    { id: 'sess-1', sell_fee_rate: '0.001', take_profit_percent: '0.02', trailing_stop_percent: '0', stop_loss_percent: '0.02' },
+    'ZECUSDT', '2026-12-29T12:00:05Z', '0.999', '500', '500', null, Date.parse('2026-12-29T12:05:00Z'))
   let inserts = 0, bookCalls = 0
   gas.currentSession = () => ({
     id: 'sess-1', timeframe: '5m', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
@@ -471,4 +471,93 @@ test('mid-5m holding quote failure does not write an ERROR row and far-future FL
 
   assert.throws(() => gas.runPaperTrader(), /HTTP 418/)
   assert.equal(inserts, 0)
+})
+
+test('trailing TP arms at +2% net, rides peaks across 1m/5m rollover, and exits on 1% pullback', () => {
+  const gas = sandbox()
+  const props = gas.PropertiesService.getScriptProperties()
+  const inserts = []
+  let bid = '513' // +2.39% net -> arms trailing at +2%
+  let latestRow = {
+    symbol: 'ZECUSDT', action: 'BUY', model_id: 'google/gemini-decision-2-20261215',
+    cash_after: '500', asset_after: '0.999', candle_close_at: '2026-12-29T12:05:00Z',
+  }
+  const session = {
+    id: 'sess-1', timeframe: '5m', initial_cash_usdt: '1000',
+    probability_threshold: '0.73', min_trade_fraction: '0.50', max_trade_fraction: '0.75',
+    minimum_trade_usdt: '5', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    take_profit_percent: '0.02', trailing_stop_percent: '0.01', stop_loss_percent: '0.02',
+  }
+  gas.currentSession = () => session
+  gas.latestRun = () => latestRow
+  gas.latestBuyRun = () => ({
+    notional_usdt: '500', fill_price: '500', quote_observed_at: '2026-12-29T12:00:05Z',
+  })
+  gas.latestCandleTime = () => ({
+    openTime: Date.parse('2026-12-29T12:05:00Z'),
+    closeTime: Date.parse('2026-12-29T12:10:00Z') - 1,
+    observedAt: gas.now,
+  })
+  gas.freshBookQuote = () => ({
+    symbol: 'ZECUSDT', baseAsset: 'ZEC', bid: gas.decimal(bid), ask: gas.decimal(bid),
+    observedAt: new Date(gas.now).toISOString(),
+  })
+  gas.freshMarkPrice = () => gas.decimal(bid)
+  gas.insertRun = (_props, row) => {
+    inserts.push(row)
+    latestRow = {
+      symbol: row.symbol, action: row.action, model_id: row.model_id,
+      cash_after: row.cash_after, asset_after: row.asset_after, candle_close_at: row.candle_close_at,
+      peak_net_pnl_usdt: row.indicators?.peak_net_pnl_usdt ?? null,
+      entry_at: row.indicators?.entry_at ?? null,
+    }
+  }
+
+  // 12:01:00 -> +2.39% net -> arms trailing (floor +1.39%), does NOT sell yet!
+  gas.now = Date.parse('2026-12-29T12:01:00Z')
+  gas.runPaperTrader()
+  assert.equal(inserts.length, 0)
+
+  // 12:02:00 -> spikes to 530 (+5.79% net) -> updates local HOLDING_STATE peak (floor +4.79%)
+  gas.now = Date.parse('2026-12-29T12:02:00Z')
+  bid = '530'
+  gas.runPaperTrader()
+  assert.equal(inserts.length, 0)
+  const cached = JSON.parse(props.getProperty('HOLDING_STATE'))
+  assert.ok(Number(cached.peakNetPnlUsdt) > 28)
+
+  // 12:05:05 -> 5m boundary rollover: HOLDING_STATE expired, price dipped to 526 (+4.99% net > +4.79% floor)
+  // Peak (+5.79%) MUST survive rollover and persist to Supabase HOLD row!
+  gas.now = Date.parse('2026-12-29T12:05:05Z')
+  bid = '526'
+  gas.runPaperTrader()
+  assert.equal(inserts.length, 1)
+  assert.equal(inserts[0].action, 'HOLD')
+  assert.equal(inserts[0].indicators.trailing_armed, true)
+  assert.ok(inserts[0].indicators.peak_net_pnl_percent > 5.7)
+  assert.ok(inserts[0].indicators.trailing_floor_percent > 4.7)
+
+  // 12:06:00 -> pulls back to 524 (+4.59% net <= +4.79% floor) -> exits 100% as take_profit!
+  gas.now = Date.parse('2026-12-29T12:06:00Z')
+  bid = '524'
+  gas.runPaperTrader()
+  assert.equal(inserts.length, 2)
+  assert.equal(inserts[1].action, 'SELL')
+  assert.equal(inserts[1].asset_after, '0')
+  assert.equal(inserts[1].indicators.exit_trigger, 'take_profit')
+  assert.ok(inserts[1].indicators.net_pnl_percent > 4.5)
+})
+
+test('trailing TP flash-crash below breakeven after arming exits as stop_loss', () => {
+  const gas = sandbox()
+  const session = {
+    id: 'sess-1', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    take_profit_percent: '0.02', trailing_stop_percent: '0.01', stop_loss_percent: '0.02',
+  }
+  const balances = { cash: gas.decimal('500'), asset: gas.decimal('0.999') }
+  const entry = { notional_usdt: '500', fill_price: '500', quote_observed_at: '2026-12-29T12:00:00Z' }
+  // Previously peaked at +$12 (+2.4%, armed), then flash-crashed to 495 (-1.2% net)
+  const check = gas.positionCheck(session, balances, entry, gas.decimal('495'), gas.decimal('12'))
+  assert.equal(check.trailingArmed, true)
+  assert.equal(check.trigger, 'stop_loss')
 })

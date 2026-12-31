@@ -15,6 +15,7 @@ create table public.ai_paper_trader_sessions (
   buy_fee_rate numeric not null default 0.001,
   sell_fee_rate numeric not null default 0.001,
   take_profit_percent numeric not null default 0.02,
+  trailing_stop_percent numeric not null default 0.01,
   stop_loss_percent numeric not null default 0.02,
   constraint ai_paper_trader_sessions_pkey primary key (id),
   constraint ai_paper_trader_sessions_initial_cash_usdt_check check (
@@ -50,7 +51,12 @@ create table public.ai_paper_trader_sessions (
       ) > 0
     )
   ),
-  constraint ai_paper_trader_sessions_probability_threshold_check check ((probability_threshold = 0.67)),
+  constraint ai_paper_trader_sessions_probability_threshold_check check (
+    (
+      (probability_threshold >= 0.50)
+      and (probability_threshold < (1)::numeric)
+    )
+  ),
   constraint ai_paper_trader_sessions_fee_rate_check check (
     (
       (fee_rate >= (0)::numeric)
@@ -73,6 +79,12 @@ create table public.ai_paper_trader_sessions (
     (
       (take_profit_percent > (0)::numeric)
       and (take_profit_percent <= (1)::numeric)
+    )
+  ),
+  constraint ai_paper_trader_sessions_trailing_stop_percent_check check (
+    (
+      (trailing_stop_percent >= (0)::numeric)
+      and (trailing_stop_percent < (1)::numeric)
     )
   ),
   constraint ai_paper_trader_sessions_stop_loss_percent_check check (
@@ -208,13 +220,13 @@ create table public.ai_paper_trader_runs (
         and (skip_reason is null)
         and (
           (buy_probability is null)
-          or (GREATEST(buy_probability, sell_probability) < 0.67)
+          or (GREATEST(buy_probability, sell_probability) < (1)::numeric)
         )
       )
       or (
         (action = 'BUY'::text)
         and (selected_signal = 'BUY'::text)
-        and (GREATEST(buy_probability, sell_probability) >= 0.67)
+        and (GREATEST(buy_probability, sell_probability) >= 0.50)
         and (trade_fraction is not null)
         and (skip_reason is null)
       )
@@ -226,14 +238,14 @@ create table public.ai_paper_trader_runs (
           (selected_signal is null)
           or (
             (selected_signal = 'SELL'::text)
-            and (GREATEST(buy_probability, sell_probability) >= 0.67)
+            and (GREATEST(buy_probability, sell_probability) >= 0.50)
           )
         )
       )
       or (
         (action = 'SKIP'::text)
         and (skip_reason is not null)
-        and (GREATEST(buy_probability, sell_probability) >= 0.67)
+        and (GREATEST(buy_probability, sell_probability) >= 0.50)
         and (trade_fraction is not null)
       )
       or (
@@ -491,3 +503,11 @@ create table public.ai_paper_trader_runs (
 ) TABLESPACE pg_default;
 
 create index IF not exists ai_paper_trader_runs_session_latest on public.ai_paper_trader_runs using btree (session_id, candle_close_at desc) TABLESPACE pg_default;
+
+-- 3. Admin allowlist (UID-locked write access for /admin)
+create table public.ai_paper_trader_admins (
+  user_id uuid not null,
+  created_at timestamp with time zone not null default now(),
+  constraint ai_paper_trader_admins_pkey primary key (user_id),
+  constraint ai_paper_trader_admins_user_id_fkey foreign key (user_id) references auth.users (id) on delete cascade
+) TABLESPACE pg_default;

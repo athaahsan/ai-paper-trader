@@ -29,8 +29,9 @@ function PositionSummary({ run }) {
   if (!isHoldingRun(run)) return null
   const info = positionInfo(run)
   const triggerLabel = info.exitTrigger === 'take_profit'
-    ? 'Take profit (+TP)' : info.exitTrigger === 'stop_loss' ? 'Stop loss (−SL)' : 'Holding (within targets)'
+    ? 'Take profit (+TP)' : info.exitTrigger === 'stop_loss' ? 'Stop loss (−SL)' : info.trailingArmed ? 'Trailing TP armed' : 'Holding (within targets)'
   const tp = info.takeProfitPercent === null ? '—' : `+${amount(info.takeProfitPercent * 100, 2).replace(/\.?0+$/, '')}%`
+  const trail = info.trailingStopPercent > 0 ? ` (${amount(info.trailingStopPercent * 100, 2).replace(/\.?0+$/, '')}% trail)` : ''
   const sl = info.stopLossPercent === null ? '—' : `−${amount(info.stopLossPercent * 100, 2).replace(/\.?0+$/, '')}%`
   return <section className="rotation-detail">
     <h3>Position monitor · {triggerLabel}</h3>
@@ -40,7 +41,9 @@ function PositionSummary({ run }) {
       <div><dt>Entry cost · USDT</dt><dd>{money(info.entryUsdt)}</dd></div>
       <div><dt>Net PnL · USDT</dt><dd className={info.netPnlUsdt !== null ? (info.netPnlUsdt >= 0 ? 'positive' : 'negative') : ''}>{info.netPnlUsdt === null ? '—' : `${info.netPnlUsdt > 0 ? '+' : ''}${money(info.netPnlUsdt)}`}</dd></div>
       <div><dt>Net PnL · %</dt><dd className={info.netPnlPercent !== null ? (info.netPnlPercent >= 0 ? 'positive' : 'negative') : ''}>{percent(info.netPnlPercent)}</dd></div>
-      <div><dt>Exit targets (net)</dt><dd>{tp} / {sl}</dd></div>
+      {info.peakNetPnlPercent !== null && <div><dt>Peak net PnL</dt><dd className={info.peakNetPnlPercent >= 0 ? 'positive' : 'negative'}>{percent(info.peakNetPnlPercent)}</dd></div>}
+      {info.trailingArmed && info.trailingFloorPercent !== null && <div><dt>Trailing floor</dt><dd className="positive">{percent(info.trailingFloorPercent)}</dd></div>}
+      <div><dt>Exit targets (net)</dt><dd>{tp}{trail} / {sl}</dd></div>
       <div><dt>Opened at</dt><dd>{info.entryAt ? `${dateTime(info.entryAt)} UTC` : '—'}</dd></div>
     </dl>
   </section>

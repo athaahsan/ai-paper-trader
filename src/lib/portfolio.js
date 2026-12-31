@@ -114,6 +114,13 @@ export function positionInfo(run, session) {
   const meta = run?.indicators || {}
   const tp = number(meta.take_profit_percent) ?? number(session?.take_profit_percent)
   const sl = number(meta.stop_loss_percent) ?? number(session?.stop_loss_percent)
+  const trail = number(meta.trailing_stop_percent) ?? number(session?.trailing_stop_percent) ?? 0
+  const peakUsdt = number(meta.peak_net_pnl_usdt)
+  const peakPct = number(meta.peak_net_pnl_percent)
+  const floorPct = number(meta.trailing_floor_percent)
+  const armed = typeof meta.trailing_armed === 'boolean'
+    ? meta.trailing_armed
+    : Boolean(trail > 0 && tp !== null && peakPct !== null && peakPct >= tp * 100)
   return {
     mode: meta.position_mode || (isHoldingRun(run) ? 'holding' : null),
     entryUsdt: number(meta.entry_usdt),
@@ -122,7 +129,12 @@ export function positionInfo(run, session) {
     netPnlUsdt: number(meta.net_pnl_usdt),
     netPnlPercent: number(run?.net_pnl_percent ?? meta.net_pnl_percent),
     takeProfitPercent: tp,
+    trailingStopPercent: trail,
     stopLossPercent: sl,
+    peakNetPnlUsdt: peakUsdt,
+    peakNetPnlPercent: peakPct,
+    trailingArmed: armed,
+    trailingFloorPercent: floorPct ?? (armed && peakPct !== null ? peakPct - trail * 100 : null),
     exitTrigger: exitTrigger(run),
   }
 }
@@ -136,10 +148,22 @@ export function livePositionPnl(run, session, quote) {
   const sellFee = number(session?.sell_fee_rate) ?? number(session?.fee_rate) ?? 0.001
   const netExit = asset * price * (1 - sellFee)
   const netPnlUsdt = netExit - info.entryUsdt
+  const netPnlPercent = (netPnlUsdt / info.entryUsdt) * 100
+  const peakNetPnlUsdt = info.peakNetPnlUsdt !== null && info.peakNetPnlUsdt > netPnlUsdt
+    ? info.peakNetPnlUsdt : netPnlUsdt
+  const peakNetPnlPercent = (peakNetPnlUsdt / info.entryUsdt) * 100
+  const trail = info.trailingStopPercent ?? 0
+  const tp = info.takeProfitPercent ?? 0.02
+  const trailingArmed = trail > 0 && (info.trailingArmed || peakNetPnlPercent >= tp * 100)
+  const trailingFloorPercent = trailingArmed ? peakNetPnlPercent - trail * 100 : null
   return {
     ...info,
     netPnlUsdt,
-    netPnlPercent: (netPnlUsdt / info.entryUsdt) * 100,
+    netPnlPercent,
+    peakNetPnlUsdt,
+    peakNetPnlPercent,
+    trailingArmed,
+    trailingFloorPercent,
     live: true,
   }
 }
@@ -167,8 +191,9 @@ export function modelInputs(run) {
       'switch_lead_threshold', 'leader_relative_lead',
       'active_pair_rank', 'active_pair_change_percent', 'active_pair_market_cap_rank',
       'position_mode', 'entry_usdt', 'entry_price', 'entry_at',
-      'take_profit_percent', 'stop_loss_percent',
-      'net_pnl_usdt', 'net_pnl_percent', 'exit_trigger',
+      'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent',
+      'net_pnl_usdt', 'net_pnl_percent', 'peak_net_pnl_usdt', 'peak_net_pnl_percent',
+      'trailing_armed', 'trailing_floor_percent', 'exit_trigger',
     ].includes(key)))
 }
 

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Activity, ArrowRight, Coins, ChartNoAxesCombined, ChevronRight, Clock3, Database, ExternalLink, Layers3, LayoutDashboard, Menu, Receipt, RefreshCw, Settings2, ShieldCheck, SlidersHorizontal, Wallet, Zap } from 'lucide-react'
 import { Dropdown, Hint } from './components/Controls'
 import Market from './components/Market'
@@ -11,6 +11,11 @@ import { age, apiCost, baseAsset, decimalText, equityPoints, isRunStale, marketQ
 import './App.css'
 
 const MarketChart = lazy(() => import('./components/MarketChart'))
+const AdminPage = lazy(() => import('./components/AdminPage'))
+
+function isAdminRoute() {
+  return typeof window !== 'undefined' && /^\/admin\/?$/.test(window.location.pathname)
+}
 
 const navigation = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -26,6 +31,29 @@ const titles = {
 }
 
 export default function App() {
+  const [adminMode, setAdminMode] = useState(isAdminRoute)
+
+  useEffect(() => {
+    const sync = () => setAdminMode(isAdminRoute())
+    window.addEventListener('popstate', sync)
+    return () => window.removeEventListener('popstate', sync)
+  }, [])
+
+  const exitAdmin = () => {
+    window.history.pushState({}, '', '/')
+    setAdminMode(false)
+  }
+
+  if (adminMode) {
+    return <Suspense fallback={<div className="admin-shell"><main className="admin-main"><section className="panel admin-card admin-center"><p>Loading admin…</p></section></main></div>}>
+      <AdminPage onBack={exitAdmin} />
+    </Suspense>
+  }
+
+  return <Dashboard />
+}
+
+function Dashboard() {
   const [view, setView] = useState('overview')
   const [hours, setHours] = useState(24)
   const [menu, setMenu] = useState(false)

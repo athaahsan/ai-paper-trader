@@ -20,10 +20,11 @@ const initial = { volume: true }
 const eventLabels = { BUY: 'Buy', SELL: 'Sell', EXIT: 'Forced sale', HOLD: 'Hold', SKIP: 'Skip' }
 const eventTitle = event => event.exitTrigger === 'take_profit'
   ? 'Take profit' : event.exitTrigger === 'stop_loss' ? 'Stop loss' : eventLabels[event.action]
+const eventColor = event => event?.exitTrigger === 'take_profit' ? colors.BUY : (colors[event?.action] || '#f5f7fa')
 
 function MarkerDetails({ items, asset }) {
   return items.map((event, i) => <div className="marker-info" key={i}>
-    <strong style={{ color: colors[event.action] }}>
+    <strong style={{ color: eventColor(event) }}>
       {eventTitle(event)} · {asset}
     </strong>
     <span>{dateTime(event.at)}:{new Date(event.at).toISOString().slice(17, 19)} UTC</span>
@@ -122,7 +123,7 @@ function PairChart({ symbol, rows, latest, session, interval, studies, flags, se
     { value: 'latest', label: events.length ? 'Jump to event' : 'No visible events', icon: LocateFixed },
     ...events.slice().reverse().map(event => ({
       value: event.at + event.action, label: `${dateTime(event.at)} UTC · ${eventTitle(event)}`,
-      color: colors[event.action],
+      color: eventColor(event),
     })),
   ], [events])
   const usingFocus = Boolean(focus && focus.symbol === symbol && jumpChoice.forFocus !== focus.nonce)
@@ -138,13 +139,20 @@ function PairChart({ symbol, rows, latest, session, interval, studies, flags, se
       const entry = info.entryPrice ?? (latest.action === 'BUY' ? number(latest.fill_price) : null)
       if (entry && entry > 0) {
         const tp = info.takeProfitPercent ?? 0.02
+        const trail = info.trailingStopPercent ?? 0
         const sl = info.stopLossPercent ?? 0.02
         const { buy, sell } = feeRates(session)
         const factor = (1 - (buy ?? 0.001)) * (1 - (sell ?? 0.001))
         const tpLabel = amount(tp * 100, 2).replace(/\.?0+$/, '')
         const slLabel = amount(sl * 100, 2).replace(/\.?0+$/, '')
+        if (trail > 0 && info.trailingArmed && info.trailingFloorPercent !== null) {
+          const floorRate = info.trailingFloorPercent / 100
+          const floorLabel = `${info.trailingFloorPercent >= 0 ? '+' : ''}${amount(info.trailingFloorPercent, 2).replace(/\.?0+$/, '')}%`
+          lines.push({ price: entry * (1 + floorRate) / factor, color: colors.BUY, style: 'dashed', title: `Trail ${floorLabel}` })
+        } else {
+          lines.push({ price: entry * (1 + tp) / factor, color: colors.BUY, style: 'dashed', title: trail > 0 ? `TP arm +${tpLabel}%` : `TP +${tpLabel}%` })
+        }
         lines.push(
-          { price: entry * (1 + tp) / factor, color: colors.BUY, style: 'dashed', title: `TP +${tpLabel}%` },
           { price: entry, color: '#ee9b5f', style: 'dotted', title: 'Entry' },
           { price: entry * (1 - sl) / factor, color: colors.SELL, style: 'dashed', title: `SL −${slLabel}%` },
         )
@@ -154,7 +162,7 @@ function PairChart({ symbol, rows, latest, session, interval, studies, flags, se
     if (selPrice && selPrice > 0) {
       lines.push({
         price: selPrice,
-        color: colors[selection.action] || '#f5f7fa',
+        color: eventColor(selection),
         style: 'dashed',
         title: eventTitle(selection),
       })
