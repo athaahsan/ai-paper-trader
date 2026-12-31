@@ -1,4 +1,4 @@
-.market-chart { margin-bottom: 24px; }
+.market-chart { margin-bottom: 24px; scroll-margin-top: 16px; }
 .market-chart .panel-heading { flex-wrap: wrap; padding-bottom: 14px; }
 .market-chart h2 svg, .chart-navigation .text-button svg { color: var(--orange); }
 .market-chart .range-tabs { margin-left: auto; }

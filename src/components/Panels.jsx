@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
+import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, CandlestickChart, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
 import { CoinIcon } from './Market'
 import { age, amount, baseAsset, dateTime, decimalText, durationText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, number, pairedTrades, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
@@ -152,7 +152,7 @@ function exportTrades(trades) {
   downloadCsv('trading-trades.csv', text)
 }
 
-export function ActivityTable({ runs, compact, loading, hours, onDetails, onViewAll }) {
+export function ActivityTable({ runs, compact, loading, hours, onDetails, onInspectChart, onViewAll }) {
   const [filter, setFilter] = useState('ALL')
   const [visible, setVisible] = useState(100)
   const scrollRef = useRef(null)
@@ -192,7 +192,7 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
       const badgeText = trade.status === 'open' ? 'OPEN' : isTp ? 'TP' : isSl ? 'SL' : 'CLOSED'
       const pnlClass = trade.netPnlPercent === null ? '' : trade.netPnlPercent > 0 ? 'positive' : trade.netPnlPercent < 0 ? 'negative' : ''
       const targetRun = trade.sellRun || trade.buyRun
-      return <tr key={trade.id}>
+      return <tr key={trade.id} className={onInspectChart && targetRun ? 'trade-row' : ''} onClick={onInspectChart && targetRun ? () => onInspectChart(targetRun) : undefined}>
         <td className="time-cell">{dateTime(trade.openedAt)}</td>
         <td className="asset-cell">{asset}</td>
         <td><span className={`badge ${badgeClass}`}>{badgeText}</span></td>
@@ -202,7 +202,10 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
         <td>{trade.status === 'open' ? 'Open' : durationText(trade.durationMs)}</td>
         <td className={pnlClass}>{trade.netPnlPercent === null ? '—' : percent(trade.netPnlPercent)}</td>
         <td className={pnlClass}>{trade.netPnlUsdt === null ? '—' : `${trade.netPnlUsdt > 0 ? '+' : ''}${money(trade.netPnlUsdt)}`}</td>
-        <td>{targetRun && <button className="icon-button row-open" aria-label={`View ${asset} trade details`} onClick={() => onDetails(targetRun)}><ArrowUpRight size={17} /></button>}</td>
+        <td><span className="row-actions">{targetRun && <>
+          {onInspectChart && <button className="icon-button row-open" aria-label={`Inspect ${asset} trade on chart`} title="Show on chart" onClick={event => { event.stopPropagation(); onInspectChart(targetRun) }}><CandlestickChart size={15} /></button>}
+          <button className="icon-button row-open" aria-label={`View ${asset} trade details`} title="Decision details" onClick={event => { event.stopPropagation(); onDetails(targetRun) }}><ArrowUpRight size={17} /></button>
+        </>}</span></td>
       </tr>
     })}</tbody></table> : <table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th>{!compact && <><th>Quantity</th><th>Fill price</th></>}<th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
       const buy = number(run.buy_probability), sell = number(run.sell_probability)
@@ -213,7 +216,8 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
       const pnl = number(run.indicators?.net_pnl_percent)
       const pnlClass = pnl === null ? '' : pnl > 0 ? 'positive' : pnl < 0 ? 'negative' : ''
       const asset = baseAsset(run.symbol)
-      return <tr key={run.id || run.candle_close_at}>
+      const canChart = Boolean(onInspectChart && (run.action === 'BUY' || run.action === 'SELL'))
+      return <tr key={run.id || run.candle_close_at} className={canChart ? 'trade-row' : ''} onClick={canChart ? () => onInspectChart(run) : undefined}>
         <td className="time-cell">{dateTime(runTime(run))}</td>
         <td className="asset-cell">{asset}
           {run.rotation && <small>{hasExit(run) ? 'Sold' : 'From'} {baseAsset(run.rotation.from_symbol)}</small>}
@@ -224,7 +228,10 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
         <td className={pnlClass}>{pnl === null ? '—' : trigger === 'take_profit' ? `TP ${percent(pnl)}` : trigger === 'stop_loss' ? `SL ${percent(pnl)}` : percent(pnl)}</td>
         {!compact && <><td>{decimalText(run.quantity_asset)}</td><td>{unitPrice(run.fill_price)}</td></>}
         <td>{money(run.notional_usdt)}</td>
-        <td><button className="icon-button row-open" aria-label={`View ${asset} ${run.action} decision at ${dateTime(runTime(run))} UTC`} onClick={() => onDetails(run)}><ArrowUpRight size={17} /></button></td>
+        <td><span className="row-actions">
+          {canChart && <button className="icon-button row-open" aria-label={`Inspect ${asset} ${run.action} on chart`} title="Show on chart" onClick={event => { event.stopPropagation(); onInspectChart(run) }}><CandlestickChart size={15} /></button>}
+          <button className="icon-button row-open" aria-label={`View ${asset} ${run.action} decision at ${dateTime(runTime(run))} UTC`} title="Decision details" onClick={event => { event.stopPropagation(); onDetails(run) }}><ArrowUpRight size={17} /></button>
+        </span></td>
       </tr>
     })}</tbody></table>}</div>}
     <div className="table-footer"><span>{compact ? `Latest decisions · ${hours === 168 ? '7-day' : `${hours}-hour`} view` : hasMore ? `Showing ${shown.length} of ${items.length} ${tradesView ? 'trades' : 'decisions'}` : `${items.length} ${tradesView ? (items.length === 1 ? 'trade' : 'trades') : (items.length === 1 ? 'decision' : 'decisions')}`}</span>{hasMore ? <button className="text-button" onClick={() => setVisible(n => n + 100)}>Load more</button> : <span><span className="small-circle" /> Recorded by Google Apps Script</span>}</div>

@@ -30,6 +30,7 @@ export default function App() {
   const [hours, setHours] = useState(24)
   const [menu, setMenu] = useState(false)
   const [selected, setSelected] = useState(null)
+  const [chartFocus, setChartFocus] = useState(null)
   const trader = useTrader(hours)
   const { session, latest, runs, costs } = trader
   const asset = baseAsset(latest?.symbol)
@@ -43,6 +44,13 @@ export default function App() {
   const stale = isRunStale(latest, session, now)
   const pnlTone = values.pnl === null ? '' : values.pnl >= 0 ? 'positive' : 'negative'
   const go = next => { setView(next); setMenu(false); window.scrollTo({ top: 0, behavior: 'smooth' }) }
+  const focusTrade = run => {
+    const at = runTime(run)
+    if (!run?.symbol || !at) return
+    setChartFocus({ symbol: run.symbol, at, action: run.action, nonce: Date.now() })
+    setMenu(false)
+    if (view !== 'overview') setView('overview')
+  }
   const model = modelName(latest?.model_id)
   const freeGoogleTier = Boolean(latest && model.startsWith('google/') && costs?.openrouterCost === 0 && !costs?.missingOpenrouterCosts)
   const aiCostDetail = <>
@@ -81,9 +89,9 @@ export default function App() {
           <div className="costs-grid" aria-label="Session costs"><Stat label="Cumulative trading fees" value={money(costs?.tradingFees, 4)} suffix="USDT" detail="Total recorded buy & sell fees" icon={Receipt} /><Stat label="AI cost" value={apiCost(costs?.openrouterCost)} suffix="USD" detail={aiCostDetail} icon={Zap} /></div>
           <div className="primary-grid"><section className="panel performance-panel"><div className="panel-heading"><div><h2>Portfolio performance</h2><p>Value over time, including recorded fees</p></div><div className="range-tabs" aria-label="Time range">{[[6, '6H'], [24, '24H'], [168, '7D']].map(([value, label]) => <button key={value} aria-pressed={hours === value} className={hours === value ? 'active' : ''} onClick={() => setHours(value)}>{label}</button>)}</div></div><div className="chart-summary"><span className="legend-line" /> Portfolio value <span className="chart-currency">USDT</span>{syncing && <span className="chart-updating">Updating…</span>}</div><EquityChart points={points} loading={trader.loading} /><div className="chart-footer"><span><span className="small-circle orange-dot" /> {points.length ? 'Recorded valuations + latest available value' : 'Waiting for recorded valuations'}</span><span>UTC</span></div></section><Decision run={latest} session={session} quote={quote} now={now} onDetails={setSelected} /></div>
           {latest && <Suspense fallback={<div className="panel panel-heading">Loading market chart…</div>}>
-            <MarketChart key={`${session.id}:${session.timeframe}`} active={latest.symbol} rows={trader.events} latest={latest} session={session} timeframe={session.timeframe} />
+            <MarketChart key={`${session.id}:${session.timeframe}`} active={latest.symbol} rows={trader.events} latest={latest} session={session} timeframe={session.timeframe} focus={chartFocus} />
           </Suspense>}
-          <div className="secondary-grid"><ActivityTable runs={runs} compact loading={trader.loading} hours={trader.hours || hours} onDetails={setSelected} onViewAll={() => go('activity')} /><Allocation asset={asset} values={values} /></div>
+          <div className="secondary-grid"><ActivityTable runs={runs} compact loading={trader.loading} hours={trader.hours || hours} onDetails={setSelected} onInspectChart={focusTrade} onViewAll={() => go('activity')} /><Allocation asset={asset} values={values} /></div>
           <div className="overview-footnote"><ShieldCheck size={15} /><p>Paper-trading simulation on Binance Spot.<span>{trades} trades across {runs.length} decisions in this view.</span></p><button className="text-button" onClick={() => go('strategy')}>View strategy <ArrowRight size={14} /></button></div>
         </>}
         {view === 'activity' && <><div className="activity-summary"><div><span className="eyebrow">IN THIS PERIOD</span><strong>{runs.length} <span>decisions</span><i /> {trades} <span>trades</span></strong></div><div className="range-select">
@@ -93,7 +101,7 @@ export default function App() {
             { value: '24', label: 'Last 24 hours' },
             { value: '168', label: 'Last 7 days' },
           ]} />
-        </div></div><ActivityTable runs={runs} loading={trader.loading} hours={trader.hours || hours} onDetails={setSelected} /></>}
+        </div></div><ActivityTable runs={runs} loading={trader.loading} hours={trader.hours || hours} onDetails={setSelected} onInspectChart={focusTrade} /></>}
         {view === 'indicators' && <Indicators run={latest} session={session} onDetails={setSelected} />}
         {view === 'strategy' && <Strategy session={session} run={latest} />}
         {trader.totalInRange > runs.length && <p className="coverage-note">Showing the latest {runs.length} of {trader.totalInRange} decisions in this period. Choose a shorter range to see every record.</p>}

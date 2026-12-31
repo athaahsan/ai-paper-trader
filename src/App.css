@@ -154,7 +154,9 @@ th:last-child, td:last-child { padding-right: 16px; padding-left: 1px; }
 td.time-cell { font: 10px 'DM Sans', sans-serif; color: #a7aab4; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: #1c1e21; }
-.row-open { width: 21px; height: 22px; }
+tbody tr.trade-row { cursor: pointer; }
+.row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.row-open { width: 22px; height: 22px; }
 .table-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 22px; border-top: 1px solid var(--line); color: #858a96; font-size: 9px; }
 .table-footer > span:last-child { display: flex; align-items: center; gap: 6px; }
 .secondary-grid .activity-panel { display: flex; flex-direction: column; }

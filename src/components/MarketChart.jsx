@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CandlestickChart, LocateFixed, Pin, Radio, RotateCcw } from 'lucide-react'
 import { Dropdown } from './Controls'
 import { useCandles } from '../hooks/useCandles'
@@ -107,9 +107,16 @@ function ChartWindow({ symbol, interval, target, endTime, options, studies, even
   </>
 }
 
-function PairChart({ symbol, rows, latest, session, interval, studies, flags, setFlags }) {
-  const [jump, setJump] = useState('latest')
-  const [reset, setReset] = useState(0)
+function historicWindowEnd(selected, interval, now) {
+  if (!selected) return null
+  const step = intervals[interval] * 1000
+  const at = selected.time * 1000
+  // Leave room to inspect how the price moved after an older trade.
+  return at < now - 900 * step ? at + 100 * step : null
+}
+
+function PairChart({ symbol, rows, latest, session, interval, studies, flags, setFlags, focus }) {
+  const [jumpChoice, setJumpChoice] = useState({ value: 'latest', historicEnd: null, forFocus: null, reset: 0 })
   const events = useMemo(() => pairEvents(rows, symbol, interval, flags), [rows, symbol, interval, flags])
   const eventOptions = useMemo(() => [
     { value: 'latest', label: events.length ? 'Jump to event' : 'No visible events', icon: LocateFixed },
@@ -118,9 +125,12 @@ function PairChart({ symbol, rows, latest, session, interval, studies, flags, se
       color: colors[event.action],
     })),
   ], [events])
+  const usingFocus = Boolean(focus && focus.symbol === symbol && jumpChoice.forFocus !== focus.nonce)
+  const jump = usingFocus ? focus.at + focus.action : jumpChoice.value
   const selection = events.find(event => event.at + event.action === jump)
   const target = selection?.time
-  const [historicEnd, setHistoricEnd] = useState(null)
+  const historicEnd = usingFocus ? historicWindowEnd(selection, interval, focus.nonce) : jumpChoice.historicEnd
+  const reset = usingFocus ? focus.nonce : jumpChoice.reset
   const overlay = useMemo(() => {
     const lines = []
     if (!historicEnd && latest?.symbol === symbol && number(latest.asset_after) > 0) {
@@ -153,12 +163,12 @@ function PairChart({ symbol, rows, latest, session, interval, studies, flags, se
   }, [historicEnd, latest, session, symbol, selection])
   function go(value) {
     const selected = events.find(event => event.at + event.action === value)
-    const step = intervals[interval] * 1000
-    const at = selected?.time * 1000
-    // Leave room to inspect how the price moved after an older trade.
-    setHistoricEnd(at < Date.now() - 900 * step ? at + 100 * step : null)
-    setJump(value)
-    setReset(n => n + 1)
+    setJumpChoice(prev => ({
+      value,
+      historicEnd: historicWindowEnd(selected, interval, Date.now()),
+      forFocus: focus?.nonce ?? null,
+      reset: prev.reset + 1,
+    }))
   }
   function toggle(key) {
     if (selection?.action.toLowerCase() === key) go('latest')
@@ -177,18 +187,26 @@ function PairChart({ symbol, rows, latest, session, interval, studies, flags, se
   </>
 }
 
-function MarketChart({ active, rows, latest, session, timeframe }) {
-  const [pair, setPair] = useState('follow')
+function MarketChart({ active, rows, latest, session, timeframe, focus }) {
+  const sectionRef = useRef(null)
+  const [pairChoice, setPairChoice] = useState({ mode: 'follow', forFocus: null })
   const [interval, setIntervalChoice] = useState(() => (intervals[timeframe] ? timeframe : '5m'))
   const [studies, setStudies] = useState(initial)
   const [flags, setFlags] = useState({})
-  const pairs = useMemo(() => [...new Set(rows.flatMap(row =>
-    [row.symbol, row.rotation?.from_symbol]).filter(Boolean))], [rows])
+  useEffect(() => {
+    if (focus?.nonce) sectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [focus?.nonce])
+  const pair = focus && pairChoice.forFocus !== focus.nonce ? focus.symbol : pairChoice.mode
+  const pairs = useMemo(() => [...new Set([
+    focus?.symbol,
+    ...rows.flatMap(row => [row.symbol, row.rotation?.from_symbol]),
+  ].filter(Boolean))], [rows, focus?.symbol])
   const symbol = pairs.includes(pair) ? pair : active
-  return <section className="panel market-chart" aria-label="Market chart">
+  return <section ref={sectionRef} className="panel market-chart" aria-label="Market chart">
     <div className="panel-heading">
       <h2><CandlestickChart size={17} /> Market chart</h2>
-      <Dropdown label="Chart pair" value={pair === symbol ? pair : 'follow'} onChange={setPair}
+      <Dropdown label="Chart pair" value={pair === symbol ? pair : 'follow'}
+        onChange={next => setPairChoice({ mode: next, forFocus: focus?.nonce ?? null })}
         icon={pair === symbol ? Pin : Radio} options={[
           { value: 'follow', label: `Follow active · ${baseAsset(active)} / USDT`, icon: Radio },
           ...pairs.map(s => ({ value: s, label: `${baseAsset(s)} / USDT${active === s ? ' · Pin' : ''}`, icon: Pin })),
@@ -203,7 +221,7 @@ function MarketChart({ active, rows, latest, session, timeframe }) {
         <button key={key} aria-pressed={Boolean(studies[key])} style={{ '--study-color': colors[key] }}
           onClick={() => setStudies(old => ({ ...old, [key]: !old[key] }))}>{label}</button>)}
     </div>
-    <PairChart key={symbol + interval} {...{ symbol, interval, rows, latest, session, studies, flags, setFlags }} />
+    <PairChart key={symbol + interval} {...{ symbol, interval, rows, latest, session, studies, flags, setFlags, focus }} />
     <footer>
       <span>Binance Spot · Indicators follow the displayed candles. See Activity for the original snapshots.</span>
       <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">TradingView Lightweight Charts™</a>
