@@ -223,7 +223,7 @@ test('binanceJson retries HTTP 418 and 429 up to twice, but fails immediately on
 test('evaluatePosition holds inside targets and sells 100% with zero dust at net TP or SL', () => {
   const gas = sandbox()
   const session = {
-    id: 'sess-1', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    id: 'sess-1', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
     take_profit_percent: '0.02', stop_loss_percent: '0.02',
   }
   // Bought 1.000 ZEC @ 500 USDT = 500 USDT spent, 0.1% buy fee -> 0.999 ZEC held
@@ -279,7 +279,7 @@ test('holding branch locks active pair and skips ranking, full candles, and Gemi
   gas.currentSession = () => ({
     id: 'sess-1', timeframe: '5m', initial_cash_usdt: '1000',
     probability_threshold: '0.67', min_trade_fraction: '0.25', max_trade_fraction: '0.50',
-    minimum_trade_usdt: '5', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    minimum_trade_usdt: '5', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
     take_profit_percent: '0.02', stop_loss_percent: '0.02',
   })
   gas.latestRun = () => ({
@@ -315,7 +315,7 @@ test('flat branch buys with 25%-50% sizing and buy_fee_rate', () => {
   const gas = sandbox()
   const session = {
     id: 'sess-1', probability_threshold: '0.67', min_trade_fraction: '0.25', max_trade_fraction: '0.50',
-    minimum_trade_usdt: '5', fee_rate: '0.001', buy_fee_rate: '0.002', sell_fee_rate: '0.004',
+    minimum_trade_usdt: '5', buy_fee_rate: '0.002', sell_fee_rate: '0.004',
   }
   const market = {
     baseAsset: 'SOL', bid: gas.decimal('100'), ask: gas.decimal('100'), mark: gas.decimal('100'),
@@ -350,7 +350,7 @@ test('mid-5m holding check uses 1 bookTicker call on HOLD, exits immediately on 
     return {
       id: 'sess-1', timeframe: '5m', initial_cash_usdt: '1000',
       probability_threshold: '0.67', min_trade_fraction: '0.25', max_trade_fraction: '0.50',
-      minimum_trade_usdt: '5', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+      minimum_trade_usdt: '5', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
       take_profit_percent: '0.02', stop_loss_percent: '0.02',
     }
   }
@@ -421,7 +421,7 @@ test('cached HOLDING_STATE TP trigger re-verifies live Supabase and cancels sell
     'ZECUSDT', '2026-12-29T12:00:05Z', '0.999', '500', '500', null, Date.parse('2026-12-29T12:05:00Z'))
   let inserts = 0, bookCalls = 0
   gas.currentSession = () => ({
-    id: 'sess-1', timeframe: '5m', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    id: 'sess-1', timeframe: '5m', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
     take_profit_percent: '0.05', stop_loss_percent: '0.02',
   })
   gas.latestRun = () => ({
@@ -457,7 +457,7 @@ test('mid-5m holding quote failure does not write an ERROR row and far-future FL
   let inserts = 0
   gas.currentSession = () => ({
     id: 'sess-1', timeframe: '5m', take_profit_percent: '0.02', stop_loss_percent: '0.02',
-    fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    buy_fee_rate: '0.001', sell_fee_rate: '0.001',
   })
   gas.latestRun = () => ({
     symbol: 'ZECUSDT', model_id: 'google/gemini-decision-2-20261215',
@@ -485,7 +485,7 @@ test('trailing TP arms at +2% net, rides peaks across 1m/5m rollover, and exits 
   const session = {
     id: 'sess-1', timeframe: '5m', initial_cash_usdt: '1000',
     probability_threshold: '0.73', min_trade_fraction: '0.50', max_trade_fraction: '0.75',
-    minimum_trade_usdt: '5', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    minimum_trade_usdt: '5', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
     take_profit_percent: '0.02', trailing_stop_percent: '0.01', stop_loss_percent: '0.02',
   }
   gas.currentSession = () => session
@@ -551,7 +551,7 @@ test('trailing TP arms at +2% net, rides peaks across 1m/5m rollover, and exits 
 test('trailing TP flash-crash below breakeven after arming exits as stop_loss', () => {
   const gas = sandbox()
   const session = {
-    id: 'sess-1', fee_rate: '0.001', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    id: 'sess-1', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
     take_profit_percent: '0.02', trailing_stop_percent: '0.01', stop_loss_percent: '0.02',
   }
   const balances = { cash: gas.decimal('500'), asset: gas.decimal('0.999') }

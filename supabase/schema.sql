@@ -11,7 +11,6 @@ create table public.ai_paper_trader_sessions (
   min_trade_fraction numeric not null default 0.25,
   max_trade_fraction numeric not null default 0.50,
   minimum_trade_usdt numeric not null default 5,
-  fee_rate numeric not null default 0.001,
   buy_fee_rate numeric not null default 0.001,
   sell_fee_rate numeric not null default 0.001,
   take_profit_percent numeric not null default 0.02,
@@ -55,12 +54,6 @@ create table public.ai_paper_trader_sessions (
     (
       (probability_threshold >= 0.50)
       and (probability_threshold < (1)::numeric)
-    )
-  ),
-  constraint ai_paper_trader_sessions_fee_rate_check check (
-    (
-      (fee_rate >= (0)::numeric)
-      and (fee_rate < 0.1)
     )
   ),
   constraint ai_paper_trader_sessions_buy_fee_rate_check check (

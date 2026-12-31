@@ -145,7 +145,7 @@ export function livePositionPnl(run, session, quote) {
   if (!asset || asset <= 0 || !info.entryUsdt || info.entryUsdt <= 0) return info
   const price = run?.symbol && quote?.symbol === run.symbol ? number(quote.price) : null
   if (!price || price <= 0) return info
-  const sellFee = number(session?.sell_fee_rate) ?? number(session?.fee_rate) ?? 0.001
+  const sellFee = number(session?.sell_fee_rate) ?? 0.001
   const netExit = asset * price * (1 - sellFee)
   const netPnlUsdt = netExit - info.entryUsdt
   const netPnlPercent = (netPnlUsdt / info.entryUsdt) * 100
@@ -169,9 +169,8 @@ export function livePositionPnl(run, session, quote) {
 }
 
 export function feeRates(session) {
-  const fallback = number(session?.fee_rate)
-  const buy = number(session?.buy_fee_rate) ?? fallback
-  const sell = number(session?.sell_fee_rate) ?? fallback
+  const buy = number(session?.buy_fee_rate)
+  const sell = number(session?.sell_fee_rate)
   return { buy, sell }
 }
 

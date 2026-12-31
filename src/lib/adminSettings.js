@@ -18,8 +18,8 @@ export function percentInputToFraction(raw) {
 }
 
 export function sessionToSettingsForm(session) {
-  const buyFee = session?.buy_fee_rate ?? session?.fee_rate ?? 0.001
-  const sellFee = session?.sell_fee_rate ?? session?.fee_rate ?? 0.001
+  const buyFee = session?.buy_fee_rate ?? 0.001
+  const sellFee = session?.sell_fee_rate ?? 0.001
   return {
     probabilityThresholdPct: fractionToPercentInput(session?.probability_threshold ?? 0.67),
     minTradePct: fractionToPercentInput(session?.min_trade_fraction ?? 0.20),
@@ -85,7 +85,6 @@ export function validateSessionSettings(form) {
       take_profit_percent: tp,
       trailing_stop_percent: trail,
       stop_loss_percent: sl,
-      fee_rate: buyFee,
       buy_fee_rate: buyFee,
       sell_fee_rate: sellFee,
     },

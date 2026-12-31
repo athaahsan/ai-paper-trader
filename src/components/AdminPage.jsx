@@ -4,7 +4,7 @@ import { ADMIN_TABLE, configurationError, getAdminSupabase, RUN_TABLE, SESSION_T
 import { isSettingsDirty, sessionToSettingsForm, validateNewSession, validateSessionSettings } from '../lib/adminSettings'
 import { baseAsset, dateTime, money, number } from '../lib/portfolio'
 
-const SESSION_FIELDS = 'id,name,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,fee_rate,buy_fee_rate,sell_fee_rate,take_profit_percent,trailing_stop_percent,stop_loss_percent'
+const SESSION_FIELDS = 'id,name,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,buy_fee_rate,sell_fee_rate,take_profit_percent,trailing_stop_percent,stop_loss_percent'
 const CONFIDENCE_PRESETS = ['67', '70', '73', '74', '75']
 const SNIPER_V2_PRESET = {
   probabilityThresholdPct: '73',

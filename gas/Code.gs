@@ -384,8 +384,7 @@ function saveHoldingState(properties, session, symbol, entryAt, assetStr, entryU
     clearHoldingState(properties);
     return;
   }
-  const sellFeeRate = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
-    ? String(session.sell_fee_rate) : String(session.fee_rate);
+  const sellFeeRate = String(session.sell_fee_rate);
   const trail = session.trailing_stop_percent !== undefined && session.trailing_stop_percent !== null
     ? String(session.trailing_stop_percent) : '0';
   properties.setProperty(HOLDING_STATE_KEY, JSON.stringify({
@@ -484,7 +483,7 @@ function supabaseRequest(props, table, query, method, body) {
 function currentSession(props) {
   const select = 'id,timeframe,initial_cash_usdt::text,' +
     'probability_threshold::text,min_trade_fraction::text,max_trade_fraction::text,' +
-    'minimum_trade_usdt::text,fee_rate::text,buy_fee_rate::text,sell_fee_rate::text,' +
+    'minimum_trade_usdt::text,buy_fee_rate::text,sell_fee_rate::text,' +
     'take_profit_percent::text,trailing_stop_percent::text,stop_loss_percent::text';
   const rows = supabaseRequest(props, 'ai_paper_trader_sessions',
     `?select=${encodeURIComponent(select)}&order=started_at.desc,id.desc&limit=1`);
@@ -733,8 +732,7 @@ function freshQuote(instrument) {
 }
 
 function positionCheck(session, balances, entry, bid, prevPeakUsdt) {
-  const sellFeeRateStr = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
-    ? session.sell_fee_rate : session.fee_rate;
+  const sellFeeRateStr = session.sell_fee_rate;
   const sellFeeRate = decimal(sellFeeRateStr);
   const entryUsdt = decimal(entry.notional_usdt);
   const entryPrice = decimal(entry.fill_price);
@@ -1257,10 +1255,8 @@ function buildRun(session, candleCloseAt, indicators, balances, answer, market) 
     row.action = 'SKIP'; row.skip_reason = reason;
     return row;
   }
-  const buyFeeRateStr = session.buy_fee_rate !== undefined && session.buy_fee_rate !== null
-    ? session.buy_fee_rate : session.fee_rate;
-  const sellFeeRateStr = session.sell_fee_rate !== undefined && session.sell_fee_rate !== null
-    ? session.sell_fee_rate : session.fee_rate;
+  const buyFeeRateStr = session.buy_fee_rate;
+  const sellFeeRateStr = session.sell_fee_rate;
   row.action = answer.choice;
   row.fill_price = formatDecimal(price);
   row.quantity_asset = formatDecimal(quantity);

@@ -20,7 +20,6 @@ const sampleSession = {
   take_profit_percent: 0.02,
   trailing_stop_percent: 0.01,
   stop_loss_percent: 0.02,
-  fee_rate: 0.001,
   buy_fee_rate: 0.001,
   sell_fee_rate: 0.001,
 }
@@ -72,7 +71,6 @@ describe('adminSettings validation', () => {
       take_profit_percent: 0.025,
       trailing_stop_percent: 0.01,
       stop_loss_percent: 0.02,
-      fee_rate: 0.001,
       buy_fee_rate: 0.001,
       sell_fee_rate: 0.001,
     })
