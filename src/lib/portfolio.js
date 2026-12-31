@@ -108,6 +108,7 @@ export function mtfInfo(run) {
     checked: Boolean(meta.mtf_checked),
     buy5m: number(meta.buy_probability_5m),
     buy15m: number(meta.buy_probability_15m),
+    indicators15m: meta.mtf_indicators && typeof meta.mtf_indicators === 'object' ? meta.mtf_indicators : null,
     skipReason: typeof meta.mtf_skip_reason === 'string' ? meta.mtf_skip_reason : null,
   }
 }
@@ -206,7 +207,7 @@ export function modelInputs(run) {
       'net_pnl_usdt', 'net_pnl_percent', 'peak_net_pnl_usdt', 'peak_net_pnl_percent',
       'trailing_armed', 'trailing_floor_percent', 'exit_trigger',
       'mtf_timeframe', 'mtf_checked', 'mtf_weight_primary', 'mtf_weight_confirm',
-      'buy_probability_5m', 'buy_probability_15m', 'mtf_skip_reason',
+      'buy_probability_5m', 'buy_probability_15m', 'mtf_indicators', 'mtf_skip_reason',
     ].includes(key)))
 }
 

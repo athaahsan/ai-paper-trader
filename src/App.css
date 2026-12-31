@@ -127,7 +127,13 @@ h1 { font-size: clamp(25px, 2.3vw, 34px); font-weight: 500; letter-spacing: -1.1
 .confidence-track .buy { background: #7eaf97; }
 .confidence-track .sell { background: #b47f81; }
 .confidence-track i { height: 11px; width: 1px; background: #c6c4bd; position: absolute; top: -3px; }
-.threshold-note { font-size: 9px; color: #8e939f; display: flex; gap: 6px; align-items: center; padding: 13px 22px 18px; }
+.mtf-breakdown { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 14px 22px 0; }
+.mtf-cell { padding: 9px 10px; border-radius: 5px; border: 1px solid #282b30; background: #141618; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.mtf-cell > span { font-size: 10px; color: #8c919d; }
+.mtf-cell > strong { font: 500 13px var(--mono); color: #dcdfe7; display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; }
+.mtf-cell > strong.mtf-skipped { font-size: 11px; font-family: 'DM Sans', sans-serif; color: #8e939f; font-weight: 450; }
+.mtf-cell > strong.mtf-skipped small { font: 10px var(--mono); color: #6f7480; }
+.threshold-note { font-size: 10px; color: #8e939f; display: flex; gap: 6px; align-items: center; padding: 12px 22px 16px; }
 .threshold-mark { width: 1px; height: 8px; display: inline-block; background: #c6c4bd; margin-left: 1px; }
 .decision-result { margin: 0 22px 18px; padding: 13px 12px; border: 1px solid #2c2e32; background: #1a1c1f; border-radius: 5px; }
 .decision-result > div { display: flex; justify-content: space-between; align-items: center; font-size: 10px; }

@@ -289,9 +289,11 @@ function runPaperTrader() {
       answer = blendDecisionAnswers(primaryAnswer, confirmAnswer);
       indicators.mtf_checked = true;
       indicators.buy_probability_15m = r4(confirmAnswer.buy);
+      indicators.mtf_indicators = confirmIndicators;
     } else {
       indicators.mtf_checked = false;
       indicators.buy_probability_15m = null;
+      indicators.mtf_indicators = null;
       indicators.mtf_skip_reason = 'below_primary_floor';
     }
 

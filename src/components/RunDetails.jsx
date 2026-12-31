@@ -76,7 +76,8 @@ export default function RunDetails({ run, onClose }) {
       ['Total run fees · USDT', decimalText(run.fee_equivalent_usdt)], ['AI cost · USD', apiCost(run.openrouter_cost_usd)],
       ['Cash before decision', money(run.cash_before)], ['Cash after decision', money(run.cash_after)], [`${asset} before`, decimalText(run.asset_before)], [`${asset} after`, decimalText(run.asset_after)], ['Quote observed', run.quote_observed_at ? `${dateTime(run.quote_observed_at)} UTC` : '—'], ['Mark price', unitPrice(run.mark_price)],
     ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-    {Object.keys(inputs).length > 0 && <><details className="raw-payload"><summary><Code2 size={15} /> Exact model inputs <ChevronDown size={15} /></summary><pre>{JSON.stringify(inputs, null, 2)}</pre></details>
+    {Object.keys(inputs).length > 0 && <><details className="raw-payload"><summary><Code2 size={15} /> Exact {inputs.timeframe || '5m'} model inputs <ChevronDown size={15} /></summary><pre>{JSON.stringify(inputs, null, 2)}</pre></details>
+    {mtf?.indicators15m && <details className="raw-payload"><summary><Code2 size={15} /> Exact {mtf.timeframe} model inputs <ChevronDown size={15} /></summary><pre>{JSON.stringify(mtf.indicators15m, null, 2)}</pre></details>}
     <p className="dialog-footnote">{run.indicators?.last_candle_is_closed === false ? 'The latest indicator readings include the forming candle as it was at capture time.' : 'Model inputs use completed candles.'} The trader requests a fresh quote after the model responds.</p></>}
   </div></dialog>
 }

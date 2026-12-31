@@ -83,18 +83,33 @@ export function Decision({ run, session, quote, now, onDetails }) {
   const winning = buy !== null && sell !== null ? Math.max(buy, sell) : null
   const mtf = mtfInfo(run)
   const thresholdPct = threshold === null ? null : amount(threshold * 100, 2).replace(/\.?0+$/, '')
-  const thresholdNote = mtf?.checked && mtf.buy5m !== null && mtf.buy15m !== null
-    ? `5m ${(mtf.buy5m * 100).toFixed(1)}% (⅔) + ${mtf.timeframe} ${(mtf.buy15m * 100).toFixed(1)}% (⅓)${thresholdPct ? ` · ${thresholdPct}% to enter` : ''}`
-    : thresholdPct === null
-      ? 'Confidence threshold set by session'
-      : mtf && !mtf.checked
-        ? `${thresholdPct}% required · ${mtf.timeframe} skipped (5m below floor)`
-        : `${thresholdPct}% required to enter`
+  const floorPct = threshold === null ? null : amount(Math.max(0, ((threshold - 1 / 3) / (2 / 3)) * 100), 1).replace(/\.?0+$/, '')
+  const thresholdNote = thresholdPct === null
+    ? 'Confidence threshold set by session'
+    : mtf ? `${thresholdPct}% blended Buy required to enter` : `${thresholdPct}% required to enter`
   const text = !run ? 'Waiting for the first decision.' : run.action === 'ERROR' ? reasonLabels[run.error_code] || 'This run could not complete.' : run.action === 'SKIP' ? reasonLabels[run.skip_reason] || 'Trade skipped by execution rules.' : run.action === 'HOLD' ? 'Neither signal reached the confidence threshold.' : `${amount(number(run.trade_fraction) * 100, 1)}% of ${run.action === 'BUY' ? 'available cash' : `${asset} holdings`} allocated.`
   return <section className="panel decision-panel">
     <div className="panel-heading"><h2><Zap size={17} /> Latest decision</h2><span className={`tiny-dot ${old || !run ? 'muted-dot' : ''}`} /></div>
     <div className="decision-main"><div><span className="eyebrow">{mtf?.checked ? `MTF SIGNAL (5M + ${mtf.timeframe.toUpperCase()})` : 'MODEL SIGNAL'}{run && ` · ${asset}`}</span><div className={`decision-word ${String(run?.selected_signal || '').toLowerCase()}`}>{run?.selected_signal || (run ? 'Unavailable' : 'Awaiting data')}{run?.selected_signal === 'BUY' ? <ArrowUpRight size={30} /> : run?.selected_signal === 'SELL' ? <ArrowDownLeft size={30} /> : null}</div></div><div className="decision-confidence">{winning === null ? '—' : `${(winning * 100).toFixed(1)}%`}<span>{mtf?.checked ? 'blended' : 'confidence'}</span></div></div>
     <div className="confidence-bars">{[['Buy', buy], ['Sell', sell]].map(([label, value]) => <div className="confidence-row" key={label}><div><span>{label}</span><strong>{value === null ? '—' : `${(value * 100).toFixed(1)}%`}</strong></div><div className="confidence-track"><span className={label.toLowerCase()} style={{ width: `${(value ?? 0) * 100}%` }} />{threshold !== null && <Hint text={`${thresholdPct}% threshold`}><i style={{ left: `${threshold * 100}%` }} /></Hint>}</div></div>)}</div>
+    {mtf && <div className="mtf-breakdown" aria-label="Multi-timeframe buy score breakdown">
+      <div className="mtf-cell">
+        <span>5m Buy · ⅔</span>
+        <strong className={mtf.buy5m !== null && threshold !== null && mtf.buy5m >= threshold ? 'positive' : ''}>
+          {mtf.buy5m === null ? '—' : `${(mtf.buy5m * 100).toFixed(1)}%`}
+        </strong>
+      </div>
+      <div className="mtf-cell">
+        <span>{mtf.timeframe} Buy · ⅓</span>
+        {mtf.checked && mtf.buy15m !== null ? (
+          <strong className={mtf.buy15m >= 0.5 ? 'positive' : 'negative'}>
+            {(mtf.buy15m * 100).toFixed(1)}%
+          </strong>
+        ) : (
+          <strong className="mtf-skipped">Skipped{floorPct ? <small>5m &lt; {floorPct}%</small> : null}</strong>
+        )}
+      </div>
+    </div>}
     <div className="threshold-note"><span className="threshold-mark" />{thresholdNote}</div>
     <div className="decision-result"><div><span className="muted">Outcome</span><Badge action={run?.action} /></div>{run?.rotation && <p className="rotation-note">{hasExit(run) ? `Sold all ${baseAsset(run.rotation.from_symbol)} for USDT.` : `Switched from ${baseAsset(run.rotation.from_symbol)} while flat.`} Evaluating {asset}.</p>}<p>{text}</p></div>
     <button className="decision-footer" onClick={() => run && onDetails(run)} disabled={!run}><span><Clock3 size={13} />{age(runTime(run), now)}{old ? ' · Awaiting update' : ''}</span><ArrowRight size={15} /></button>

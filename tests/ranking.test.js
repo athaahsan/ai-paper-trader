@@ -646,6 +646,8 @@ test('flat runPaperTrader blocks ATOM-style trap when 15m disagrees and skips 15
   assert.equal(trap.row.indicators.mtf_checked, true)
   assert.equal(trap.row.indicators.buy_probability_5m, 0.736)
   assert.equal(trap.row.indicators.buy_probability_15m, 0.473)
+  assert.equal(trap.row.indicators.mtf_indicators.timeframe, '15m')
+  assert.equal(trap.row.indicators.mtf_indicators.instrument, 'ATOMUSDT')
 
   // Case 2: 5m = 71.1% + 15m = 77.6% -> blended 73.3% >= 72% -> BUY!
   const aligned = runScenario(0.711, 0.776)
