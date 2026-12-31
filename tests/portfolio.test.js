@@ -106,8 +106,8 @@ test('position helpers compute live net PnL and format asymmetric fee rates', ()
   const live = livePositionPnl(holdRun, sess, { symbol: 'ZECUSDT', price: 512 })
   assert.equal(live.live, true)
   assert.ok(Math.abs(live.netPnlPercent - 2.1953) < 0.001)
-  assert.equal(feeSummary(sess), '0.10%')
-  assert.equal(feeSummary({ buy_fee_rate: '0.002222', sell_fee_rate: '0.004322' }), 'Buy 0.222% / Sell 0.432%')
+  assert.equal(feeSummary(sess), 'Buy 0.1% · Sell 0.1%')
+  assert.equal(feeSummary({ buy_fee_rate: '0.002222', sell_fee_rate: '0.004322' }), 'Buy 0.222% · Sell 0.432%')
 })
 
 test('preserve small prices, signed indicators and numeric asset prefixes', () => {

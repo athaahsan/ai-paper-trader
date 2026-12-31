@@ -7,7 +7,7 @@ import { ActivityTable, Allocation, Decision, Stat } from './components/Panels'
 import RunDetails from './components/RunDetails'
 import { Indicators, Strategy } from './components/Views'
 import { useClock, useMarket, useTrader } from './hooks/useTrader'
-import { age, amount, apiCost, baseAsset, decimalText, equityPoints, feeRates, isRunStale, marketQuote, modelName, money, percent, portfolio, runTime, tradeCount } from './lib/portfolio'
+import { age, apiCost, baseAsset, decimalText, equityPoints, feeSummary, isRunStale, marketQuote, modelName, money, percent, portfolio, runTime, tradeCount } from './lib/portfolio'
 import './App.css'
 
 const MarketChart = lazy(() => import('./components/MarketChart'))
@@ -91,10 +91,9 @@ function Dashboard() {
         ? <>Free access via <a href="https://aistudio.google.com/" target="_blank" rel="noreferrer" className="stat-link">Google AI Studio</a> (up to 10,000 req/day)</>
         : 'Since session start · API expense'}
   </>
-  const { buy: buyFee, sell: sellFee } = feeRates(session)
-  const fmtFee = rate => `${amount(rate * 100, 3).replace(/\.?0+$/, '')}%`
-  const feeDetail = buyFee !== null && sellFee !== null
-    ? <><span className="stat-model">Buy {fmtFee(buyFee)} · Sell {fmtFee(sellFee)}</span> · Total recorded fees</>
+  const feesLabel = feeSummary(session)
+  const feeDetail = feesLabel !== '—'
+    ? <><span className="stat-model">{feesLabel}</span> · Total recorded fees</>
     : 'Total recorded buy & sell fees'
   const syncing = trader.refreshing || (trader.configured && trader.hours !== hours && !trader.error)
   return <div className="app-shell">

@@ -177,8 +177,8 @@ export function feeRates(session) {
 export function feeSummary(session) {
   const { buy, sell } = feeRates(session)
   if (buy === null && sell === null) return '—'
-  if (buy === sell) return `${amount(buy * 100, 2)}%`
-  return `Buy ${amount((buy ?? 0) * 100, 3)}% / Sell ${amount((sell ?? 0) * 100, 3)}%`
+  const fmt = rate => `${amount((rate ?? 0) * 100, 3).replace(/\.?0+$/, '')}%`
+  return `Buy ${fmt(buy)} · Sell ${fmt(sell)}`
 }
 
 // These saved metadata fields are not sent to the model by the GAS.
