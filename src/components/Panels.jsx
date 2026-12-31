@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
 import { CoinIcon } from './Market'
-import { age, amount, baseAsset, dateTime, decimalText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, number, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
+import { age, amount, baseAsset, dateTime, decimalText, durationText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, number, pairedTrades, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function Badge({ action }) { return <span className={`badge ${String(action || 'waiting').toLowerCase()}`}>{action || 'WAITING'}</span> }
 export function Empty({ title, children, icon: Icon = Activity }) { return <div className="empty"><Icon size={30} strokeWidth={1.2} /><h3>{title}</h3><p>{children}</p></div> }
@@ -89,6 +89,18 @@ export function Allocation({ values, asset }) {
   </section>
 }
 
+function csvEscape(value) {
+  const text = String(value ?? '')
+  const safe = /^[=+@]|^-(?!\d+(\.\d+)?$)/.test(text) ? "'" + text : text
+  return `"${safe.replaceAll('"', '""')}"`
+}
+
+function downloadCsv(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8;' }))
+  const link = document.createElement('a'); link.href = url; link.download = filename; link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 function exportRuns(runs) {
   const rotationFields = ['from_symbol', 'quantity', 'fill_price', 'quote_observed_at', 'notional_usdt',
     'fee_rate', 'fee_usdt', 'cash_before', 'cash_after']
@@ -100,7 +112,6 @@ function exportRuns(runs) {
     'position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent', 'exit_trigger',
     'take_profit_percent', 'stop_loss_percent',
     'top_gainers_window', 'switch_lead_threshold', 'leader_relative_lead', 'active_pair_rank', 'top_gainers']
-  const escape = value => { const text = String(value ?? ''); return `"${(/^[=+@-]/.test(text) ? "'" + text : text).replaceAll('"', '""')}"` }
   const text = [fields.join(','), ...runs.map(run => {
     const record = { ...run, decision_at: runTime(run), snapshot_at: run.indicators?.snapshot_at,
       candle_open_at: run.indicators?.candle_open_at, last_candle_is_closed: run.indicators?.last_candle_is_closed }
@@ -112,28 +123,88 @@ function exportRuns(runs) {
     record.leader_relative_lead = relativeLead(run)
     record.active_pair_rank = run.indicators?.active_pair_rank
     record.top_gainers = JSON.stringify(topGainersList(run))
-    return fields.map(field => escape(record[field])).join(',')
+    return fields.map(field => csvEscape(record[field])).join(',')
   })].join('\r\n')
-  const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8;' }))
-  const link = document.createElement('a'); link.href = url; link.download = 'trading-decisions.csv'; link.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  downloadCsv('trading-decisions.csv', text)
+}
+
+function exportTrades(trades) {
+  const fields = ['opened_at', 'closed_at', 'duration_minutes', 'symbol', 'status', 'exit_trigger',
+    'buy_probability', 'entry_price', 'exit_price', 'entry_usdt', 'exit_usdt', 'net_pnl_usdt', 'net_pnl_percent']
+  const text = [fields.join(','), ...trades.map(trade => {
+    const record = {
+      opened_at: trade.openedAt,
+      closed_at: trade.closedAt,
+      duration_minutes: trade.durationMs === null ? '' : Math.round(trade.durationMs / 60000),
+      symbol: trade.symbol,
+      status: trade.status,
+      exit_trigger: trade.exitTrigger,
+      buy_probability: trade.buyProbability,
+      entry_price: trade.entryPrice,
+      exit_price: trade.exitPrice,
+      entry_usdt: trade.entryUsdt,
+      exit_usdt: trade.exitUsdt,
+      net_pnl_usdt: trade.netPnlUsdt,
+      net_pnl_percent: trade.netPnlPercent,
+    }
+    return fields.map(field => csvEscape(record[field])).join(',')
+  })].join('\r\n')
+  downloadCsv('trading-trades.csv', text)
 }
 
 export function ActivityTable({ runs, compact, loading, hours, onDetails, onViewAll }) {
   const [filter, setFilter] = useState('ALL')
   const [visible, setVisible] = useState(100)
   const scrollRef = useRef(null)
+  const tradesView = !compact && filter === 'TRADES'
+  const trades = tradesView ? pairedTrades(runs) : []
+  const closedTrades = tradesView ? trades.filter(t => t.status === 'closed') : []
+  const wins = closedTrades.filter(t => t.exitTrigger === 'take_profit' || (t.exitTrigger === null && (t.netPnlUsdt ?? 0) >= 0)).length
+  const losses = closedTrades.length - wins
+  const winRate = closedTrades.length ? (wins / closedTrades.length) * 100 : null
+  const totalPnl = closedTrades.reduce((sum, t) => sum + (t.netPnlUsdt ?? 0), 0)
+  const openCount = trades.length - closedTrades.length
   const filtered = filter === 'ALL' ? runs : runs.filter(run => filter === 'SWITCH' ? run.rotation : run.action === filter)
-  const shown = compact ? filtered.slice(0, 5) : filtered.slice(0, visible)
-  const hasMore = !compact && shown.length < filtered.length
+  const items = tradesView ? trades : filtered
+  const shown = compact ? items.slice(0, 5) : items.slice(0, visible)
+  const hasMore = !compact && shown.length < items.length
   function onScroll(event) {
     if (!hasMore) return
     const el = event.currentTarget
     if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) setVisible(n => n + 100)
   }
-  return <section className="panel activity-panel"><div className="panel-heading"><div className="heading-with-count"><h2>{compact ? 'Recent activity' : 'All decisions'}</h2><span className="count-label">{runs.length}</span></div>{compact ? <button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button> : <button className="subtle-button" disabled={!filtered.length} onClick={() => exportRuns(filtered)}><Download size={14} /> Export CSV</button>}</div>
-    {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{['ALL', 'BUY', 'SELL', 'HOLD', 'SKIP', 'ERROR', 'SWITCH'].map(action => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setVisible(100); if (scrollRef.current) scrollRef.current.scrollTop = 0 }}>{action === 'ALL' ? 'All activity' : action === 'SWITCH' ? 'Pair changes' : action[0] + action.slice(1).toLowerCase()}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
-    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div ref={scrollRef} className={compact ? 'table-scroll' : 'table-scroll table-scroll-tall'} onScroll={compact ? undefined : onScroll}><table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th>{!compact && <><th>Quantity</th><th>Fill price</th></>}<th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
+  const tabs = [
+    ['ALL', 'All activity'], ['TRADES', 'Trades'], ['BUY', 'Buy'], ['SELL', 'Sell'],
+    ['HOLD', 'Hold'], ['SKIP', 'Skip'], ['ERROR', 'Error'], ['SWITCH', 'Pair changes'],
+  ]
+  return <section className="panel activity-panel"><div className="panel-heading"><div className="heading-with-count"><h2>{compact ? 'Recent activity' : tradesView ? 'Paired trades' : 'All decisions'}</h2><span className="count-label">{tradesView ? trades.length : runs.length}</span></div>{compact ? <button className="text-button" onClick={onViewAll}>View all <ArrowRight size={14} /></button> : <button className="subtle-button" disabled={!items.length} onClick={() => tradesView ? exportTrades(trades) : exportRuns(filtered)}><Download size={14} /> Export CSV</button>}</div>
+    {!compact && <div className="table-toolbar"><div className="filter-tabs" aria-label="Filter decisions">{tabs.map(([action, label]) => <button aria-pressed={filter === action} className={filter === action ? 'active' : ''} key={action} onClick={() => { setFilter(action); setVisible(100); if (scrollRef.current) scrollRef.current.scrollTop = 0 }}>{label}</button>)}</div><span className="muted">Last {hours === 168 ? '7 days' : `${hours} hours`}</span></div>}
+    {tradesView && trades.length > 0 && <div className="trades-summary">
+      <span><strong>{wins}W / {losses}L</strong>{winRate !== null && ` · ${winRate.toFixed(1)}% win rate`}</span>
+      <span>Net <strong className={totalPnl >= 0 ? 'positive' : 'negative'}>{totalPnl > 0 ? '+' : ''}{money(totalPnl)}</strong></span>
+      {openCount > 0 && <span className="muted">{openCount} open</span>}
+    </div>}
+    {!shown.length ? <Empty title={loading ? 'Loading decisions…' : tradesView ? 'No trades in this period' : filter === 'ALL' ? 'No decisions in this period' : filter === 'SWITCH' ? 'No pair changes in this period' : `No ${filter.toLowerCase()} decisions`}>{loading ? 'Reading the trading journal.' : tradesView ? 'Completed and open Buy → Sell trades will appear here.' : 'Recorded decisions will appear here, including holds and skipped trades.'}</Empty> : <div ref={scrollRef} className={compact ? 'table-scroll' : 'table-scroll table-scroll-tall'} onScroll={compact ? undefined : onScroll}>{tradesView ? <table><thead><tr><th>Opened <span>UTC</span></th><th>Asset</th><th>Result</th><th>Buy %</th><th>Entry → Exit</th><th>Size <span>USDT</span></th><th>Hold</th><th>Net PnL %</th><th>Net PnL <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(trade => {
+      const asset = baseAsset(trade.symbol)
+      const isTp = trade.exitTrigger === 'take_profit'
+      const isSl = trade.exitTrigger === 'stop_loss'
+      const badgeClass = trade.status === 'open' ? 'skip' : isTp ? 'buy' : isSl ? 'sell' : ''
+      const badgeText = trade.status === 'open' ? 'OPEN' : isTp ? 'TP' : isSl ? 'SL' : 'CLOSED'
+      const pnlClass = trade.netPnlPercent === null ? '' : trade.netPnlPercent > 0 ? 'positive' : trade.netPnlPercent < 0 ? 'negative' : ''
+      const targetRun = trade.sellRun || trade.buyRun
+      return <tr key={trade.id}>
+        <td className="time-cell">{dateTime(trade.openedAt)}</td>
+        <td className="asset-cell">{asset}</td>
+        <td><span className={`badge ${badgeClass}`}>{badgeText}</span></td>
+        <td>{trade.buyProbability === null ? '—' : `${(trade.buyProbability * 100).toFixed(1)}%`}</td>
+        <td>{unitPrice(trade.entryPrice)} → {trade.status === 'open' ? 'Open' : unitPrice(trade.exitPrice)}</td>
+        <td>{money(trade.entryUsdt)}</td>
+        <td>{trade.status === 'open' ? 'Open' : durationText(trade.durationMs)}</td>
+        <td className={pnlClass}>{trade.netPnlPercent === null ? '—' : percent(trade.netPnlPercent)}</td>
+        <td className={pnlClass}>{trade.netPnlUsdt === null ? '—' : `${trade.netPnlUsdt > 0 ? '+' : ''}${money(trade.netPnlUsdt)}`}</td>
+        <td>{targetRun && <button className="icon-button row-open" aria-label={`View ${asset} trade details`} onClick={() => onDetails(targetRun)}><ArrowUpRight size={17} /></button>}</td>
+      </tr>
+    })}</tbody></table> : <table><thead><tr><th>Decision time <span>UTC</span></th><th>Asset</th><th>Action</th><th>Buy %</th><th>Sell %</th><th>Net PnL</th>{!compact && <><th>Quantity</th><th>Fill price</th></>}<th>Value <span>USDT</span></th><th><span className="sr-only">Details</span></th></tr></thead><tbody>{shown.map(run => {
       const buy = number(run.buy_probability), sell = number(run.sell_probability)
       const activeSignal = run.action !== 'HOLD' && buy !== null && sell !== null
       const buyClass = activeSignal && buy > sell ? 'positive' : ''
@@ -155,7 +226,7 @@ export function ActivityTable({ runs, compact, loading, hours, onDetails, onView
         <td>{money(run.notional_usdt)}</td>
         <td><button className="icon-button row-open" aria-label={`View ${asset} ${run.action} decision at ${dateTime(runTime(run))} UTC`} onClick={() => onDetails(run)}><ArrowUpRight size={17} /></button></td>
       </tr>
-    })}</tbody></table></div>}
-    <div className="table-footer"><span>{compact ? `Latest decisions · ${hours === 168 ? '7-day' : `${hours}-hour`} view` : hasMore ? `Showing ${shown.length} of ${filtered.length} decisions` : `${filtered.length} ${filtered.length === 1 ? 'decision' : 'decisions'}`}</span>{hasMore ? <button className="text-button" onClick={() => setVisible(n => n + 100)}>Load more</button> : <span><span className="small-circle" /> Recorded by Google Apps Script</span>}</div>
+    })}</tbody></table>}</div>}
+    <div className="table-footer"><span>{compact ? `Latest decisions · ${hours === 168 ? '7-day' : `${hours}-hour`} view` : hasMore ? `Showing ${shown.length} of ${items.length} ${tradesView ? 'trades' : 'decisions'}` : `${items.length} ${tradesView ? (items.length === 1 ? 'trade' : 'trades') : (items.length === 1 ? 'decision' : 'decisions')}`}</span>{hasMore ? <button className="text-button" onClick={() => setVisible(n => n + 100)}>Load more</button> : <span><span className="small-circle" /> Recorded by Google Apps Script</span>}</div>
   </section>
 }

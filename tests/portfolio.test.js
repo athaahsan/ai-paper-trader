@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  baseAsset, coinIconUrls, costTotals, decimalText, equityPoints, exitTrigger, feeSummary,
-  isHoldingRun, livePositionPnl, marketQuote, modelInputs, modelName, portfolio, positionInfo,
+  baseAsset, coinIconUrls, costTotals, decimalText, durationText, equityPoints, exitTrigger, feeSummary,
+  isHoldingRun, livePositionPnl, marketQuote, modelInputs, modelName, pairedTrades, portfolio, positionInfo,
   rankingWindow, relativeLead, switchLeadThreshold, topGainersList, tradeCount, unitPrice,
 } from '../src/lib/portfolio.js'
 
@@ -127,4 +127,43 @@ test('preserve small prices, signed indicators and numeric asset prefixes', () =
   assert.equal(coinIconUrls('1000PEPE').length, 4)
   assert.deepEqual(coinIconUrls(''), [])
   assert.deepEqual(coinIconUrls('../BTC'), [])
+})
+
+test('pairedTrades matches BUY to SELL, preserves open trades and window-edge exits, and formats duration', () => {
+  const runs = [
+    {
+      id: 'buy-2', symbol: 'PUMPUSDT', action: 'BUY', buy_probability: '0.736',
+      fill_price: '0.00372', notional_usdt: '261.74', quote_observed_at: '2026-12-31T02:35:00Z',
+      candle_close_at: '2026-12-31T02:40:00Z',
+    },
+    {
+      id: 'sell-1', symbol: 'STRKUSDT', action: 'SELL', fill_price: '0.07875', notional_usdt: '309.46',
+      fee_amount: '0.31', quote_observed_at: '2026-12-31T02:32:00Z', candle_close_at: '2026-12-31T02:35:00.001Z',
+      indicators: { exit_trigger: 'take_profit', net_pnl_usdt: '6.26', net_pnl_percent: 2.0682, entry_price: '0.077', entry_usdt: '302.88' },
+    },
+    {
+      id: 'buy-1', symbol: 'STRKUSDT', action: 'BUY', buy_probability: '0.783',
+      fill_price: '0.077', notional_usdt: '302.88', quote_observed_at: '2026-12-31T01:50:00Z',
+      candle_close_at: '2026-12-31T01:55:00Z',
+    },
+    {
+      id: 'sell-0', symbol: 'ZECUSDT', action: 'SELL', fill_price: '938.3', notional_usdt: '245.59',
+      fee_amount: '0.25', quote_observed_at: '2026-12-30T09:34:00Z', candle_close_at: '2026-12-30T09:35:00.001Z',
+      indicators: { exit_trigger: 'stop_loss', net_pnl_usdt: '-5.63', net_pnl_percent: -2.24, entry_price: '957.9', entry_usdt: '250.97', entry_at: '2026-12-30T08:50:00Z' },
+    },
+  ]
+  const trades = pairedTrades(runs)
+  assert.equal(trades.length, 3)
+  assert.equal(trades[0].status, 'open')
+  assert.equal(trades[0].symbol, 'PUMPUSDT')
+  assert.equal(trades[0].buyProbability, 0.736)
+  assert.equal(trades[1].status, 'closed')
+  assert.equal(trades[1].exitTrigger, 'take_profit')
+  assert.equal(trades[1].buyProbability, 0.783)
+  assert.equal(durationText(trades[1].durationMs), '42m')
+  assert.equal(trades[2].status, 'closed')
+  assert.equal(trades[2].exitTrigger, 'stop_loss')
+  assert.equal(trades[2].buyProbability, null)
+  assert.equal(durationText(trades[2].durationMs), '44m')
+  assert.equal(durationText(227 * 60000), '3h 47m')
 })

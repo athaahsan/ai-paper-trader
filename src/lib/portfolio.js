@@ -268,3 +268,88 @@ export function equityPoints(runs) {
     return [{ time, value: cash + asset * (price ?? 0), symbol: run.symbol, rotated: Boolean(run.rotation) }]
   }).sort((a, b) => a.time - b.time)
 }
+
+export function durationText(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const minutes = Math.round(ms / 60000)
+  if (minutes < 1) return '<1m'
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const rem = minutes % 60
+  if (hours < 24) return rem ? `${hours}h ${rem}m` : `${hours}h`
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return remHours ? `${days}d ${remHours}h` : `${days}d`
+}
+
+export function pairedTrades(runs) {
+  const ordered = [...runs].sort((a, b) => {
+    const ta = Date.parse(runTime(a)), tb = Date.parse(runTime(b))
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb
+    return Date.parse(a.candle_close_at) - Date.parse(b.candle_close_at)
+  })
+  const trades = []
+  let open = null
+  for (const run of ordered) {
+    if (run.action === 'BUY') {
+      open = {
+        id: run.id || run.candle_close_at,
+        symbol: run.symbol,
+        openedAt: runTime(run),
+        buyProbability: number(run.buy_probability),
+        entryPrice: number(run.fill_price),
+        entryUsdt: number(run.notional_usdt),
+        buyRun: run,
+      }
+    } else if (run.action === 'SELL') {
+      const closedAt = runTime(run)
+      const matched = open && open.symbol === run.symbol ? open : null
+      const meta = run.indicators || {}
+      const openedAt = matched?.openedAt || (typeof meta.entry_at === 'string' ? meta.entry_at : null)
+      const entryPrice = matched?.entryPrice ?? number(meta.entry_price)
+      const entryUsdt = matched?.entryUsdt ?? number(meta.entry_usdt)
+      const exitPrice = number(run.fill_price)
+      const exitUsdt = number(run.notional_usdt)
+      const sellFee = number(run.fee_amount) ?? 0
+      const netPnlUsdt = number(meta.net_pnl_usdt) ??
+        (exitUsdt !== null && entryUsdt !== null ? exitUsdt - sellFee - entryUsdt : null)
+      const netPnlPercent = number(run.net_pnl_percent ?? meta.net_pnl_percent) ??
+        (netPnlUsdt !== null && entryUsdt > 0 ? (netPnlUsdt / entryUsdt) * 100 : null)
+      const openedMs = Date.parse(openedAt), closedMs = Date.parse(closedAt)
+      trades.push({
+        id: run.id || run.candle_close_at,
+        symbol: run.symbol,
+        status: 'closed',
+        openedAt,
+        closedAt,
+        durationMs: Number.isFinite(openedMs) && Number.isFinite(closedMs) ? Math.max(0, closedMs - openedMs) : null,
+        buyProbability: matched?.buyProbability ?? null,
+        entryPrice,
+        exitPrice,
+        entryUsdt,
+        exitUsdt,
+        exitTrigger: exitTrigger(run),
+        netPnlUsdt,
+        netPnlPercent,
+        buyRun: matched?.buyRun || null,
+        sellRun: run,
+      })
+      if (matched) open = null
+    }
+  }
+  if (open) {
+    trades.push({
+      ...open,
+      status: 'open',
+      closedAt: null,
+      durationMs: null,
+      exitPrice: null,
+      exitUsdt: null,
+      exitTrigger: null,
+      netPnlUsdt: null,
+      netPnlPercent: null,
+      sellRun: null,
+    })
+  }
+  return trades.reverse()
+}

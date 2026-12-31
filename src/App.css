@@ -203,6 +203,10 @@ tbody tr:hover { background: #1c1e21; }
 .filter-tabs button.active { background: #302821; color: #e9b286; }
 .filter-tabs button:hover:not(.active) { background: #252931; }
 .table-toolbar > span { font-size: 10px; white-space: nowrap; }
+.trades-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 11px 22px; border-top: 1px solid var(--line); background: #141517; font-size: 11px; color: #a5aab5; }
+.trades-summary strong { font-family: var(--mono); font-weight: 500; color: #e2e4ea; }
+.trades-summary strong.positive { color: var(--green); }
+.trades-summary strong.negative { color: var(--red); }
 .section-intro { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; color: #9aa1ad; font-size: 11px; margin: 27px 0 23px; }
 .section-intro > span:first-child { display: flex; align-items: center; gap: 8px; }
 .indicators-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 17px; }
