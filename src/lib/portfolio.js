@@ -100,6 +100,18 @@ export function relativeLead(run) {
   return number(run?.indicators?.leader_relative_lead)
 }
 
+export function mtfInfo(run) {
+  const meta = run?.indicators
+  if (!meta || typeof meta.mtf_timeframe !== 'string') return null
+  return {
+    timeframe: meta.mtf_timeframe,
+    checked: Boolean(meta.mtf_checked),
+    buy5m: number(meta.buy_probability_5m),
+    buy15m: number(meta.buy_probability_15m),
+    skipReason: typeof meta.mtf_skip_reason === 'string' ? meta.mtf_skip_reason : null,
+  }
+}
+
 export function isHoldingRun(run) {
   return Boolean(run && (run.indicators?.position_mode === 'holding' ||
     (run.action !== 'ERROR' && run.buy_probability == null && run.sell_probability == null)))
@@ -193,6 +205,8 @@ export function modelInputs(run) {
       'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent',
       'net_pnl_usdt', 'net_pnl_percent', 'peak_net_pnl_usdt', 'peak_net_pnl_percent',
       'trailing_armed', 'trailing_floor_percent', 'exit_trigger',
+      'mtf_timeframe', 'mtf_checked', 'mtf_weight_primary', 'mtf_weight_confirm',
+      'buy_probability_5m', 'buy_probability_15m', 'mtf_skip_reason',
     ].includes(key)))
 }
 

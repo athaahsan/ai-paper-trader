@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { ChevronDown, Code2, X } from 'lucide-react'
-import { amount, apiCost, baseAsset, candleStatus, dateTime, decimalText, hasExit, isHoldingRun, modelInputs, money, number, percent, positionInfo, reasonLabels, runTime, unitPrice } from '../lib/portfolio'
+import { amount, apiCost, baseAsset, candleStatus, dateTime, decimalText, hasExit, isHoldingRun, modelInputs, money, mtfInfo, number, percent, positionInfo, reasonLabels, runTime, unitPrice } from '../lib/portfolio'
 import { Ranking } from './Market'
 import { Badge } from './Panels'
 
@@ -54,6 +54,7 @@ export default function RunDetails({ run, onClose }) {
   const asset = baseAsset(run.symbol)
   const inputs = modelInputs(run)
   const holdingRun = isHoldingRun(run)
+  const mtf = mtfInfo(run)
   useEffect(() => { if (!ref.current.open) ref.current.showModal() }, [])
   return <dialog ref={ref} className="run-dialog" aria-label="Decision details" onClose={onClose} onClick={event => { if (event.target === event.currentTarget) ref.current.close() }}><div className="dialog-content"><div className="dialog-heading"><div><span className="eyebrow">{asset} / USDT · DECISION RECORD</span><h2>{dateTime(runTime(run))} <span>UTC</span></h2></div><button className="icon-button" aria-label="Close decision details" onClick={() => ref.current.close()}><X size={20} /></button></div>
     <div className="detail-status"><Badge action={run.action} /><span>{holdingRun ? 'Deterministic TP/SL (Gemini skipped)' : run.model_id || 'Model unavailable'}</span></div>
@@ -67,6 +68,10 @@ export default function RunDetails({ run, onClose }) {
       ['Scheduled candle end', `${dateTime(run.candle_close_at)} UTC`], ['Candle status at snapshot', candleStatus(run)],
       ['Record saved', run.recorded_at ? `${dateTime(run.recorded_at)} UTC` : 'Not recorded'],
       ['Buy probability', number(run.buy_probability) === null ? '—' : `${amount(number(run.buy_probability) * 100, 2)}%`], ['Sell probability', number(run.sell_probability) === null ? '—' : `${amount(number(run.sell_probability) * 100, 2)}%`],
+      ...(mtf ? [
+        ['5m Buy score (⅔)', mtf.buy5m === null ? '—' : `${amount(mtf.buy5m * 100, 2)}%`],
+        [`${mtf.timeframe} Buy score (⅓)`, mtf.checked && mtf.buy15m !== null ? `${amount(mtf.buy15m * 100, 2)}%` : 'Skipped (5m below floor)'],
+      ] : []),
       [`${asset} quantity`, decimalText(run.quantity_asset)], ['Fill price', unitPrice(run.fill_price)], ['Trade value', money(run.notional_usdt)], [`${asset} trade fee`, run.fee_asset ? `${decimalText(run.fee_amount)} ${run.fee_asset}` : '—'],
       ['Total run fees · USDT', decimalText(run.fee_equivalent_usdt)], ['AI cost · USD', apiCost(run.openrouter_cost_usd)],
       ['Cash before decision', money(run.cash_before)], ['Cash after decision', money(run.cash_after)], [`${asset} before`, decimalText(run.asset_before)], [`${asset} after`, decimalText(run.asset_after)], ['Quote observed', run.quote_observed_at ? `${dateTime(run.quote_observed_at)} UTC` : '—'], ['Mark price', unitPrice(run.mark_price)],

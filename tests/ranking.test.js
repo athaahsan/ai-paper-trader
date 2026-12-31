@@ -561,3 +561,102 @@ test('trailing TP flash-crash below breakeven after arming exits as stop_loss', 
   assert.equal(check.trailingArmed, true)
   assert.equal(check.trigger, 'stop_loss')
 })
+
+test('MTF ensemble prunes low 5m scores, sends 15m context when qualifying, and blends 2/3 + 1/3', () => {
+  const gas = sandbox()
+  // At 72% threshold, 2/3 * x + 1/3 * 1 >= 0.72 requires x >= 0.58
+  assert.equal(gas.shouldConfirmHigherTimeframe(0.57, 0.72), false)
+  assert.equal(gas.shouldConfirmHigherTimeframe(0.58, 0.72), true)
+
+  const blended = gas.blendDecisionAnswers(
+    { choice: 'BUY', buy: 0.74, sell: 0.26, model: 'google/gemini-decision-2', cost: 0.001 },
+    { choice: 'SELL', buy: 0.48, sell: 0.52, model: 'google/gemini-decision-2', cost: 0.002 }
+  )
+  assert.ok(Math.abs(blended.buy - (2 * 0.74 + 0.48) / 3) < 1e-12)
+  assert.ok(Math.abs(blended.buy + blended.sell - 1) < 1e-12)
+  assert.equal(blended.choice, 'BUY')
+  assert.equal(blended.cost, 0.003)
+
+  // Verify askDecisionModel uses indicators.timeframe ('15m') in prompt context
+  let sentBody = null
+  gas.requestJson = (_url, opts) => {
+    sentBody = JSON.parse(opts.payload)
+    return {
+      model: 'google/gemini-decision-2',
+      usage: { cost: 0 },
+      answers: { trade: { type: 'choice', choice: 'BUY', probabilities: { BUY: 0.76, SELL: 0.24 } } },
+    }
+  }
+  const res15 = gas.askDecisionModel({ openRouterKey: 'k' }, { instrument: 'ATOMUSDT', timeframe: '15m' })
+  assert.equal(res15.buy, 0.76)
+  assert.match(sentBody.state.context, /15m Binance ATOMUSDT spot candles/)
+  assert.equal(sentBody.state.indicators.timeframe, '15m')
+})
+
+test('flat runPaperTrader blocks ATOM-style trap when 15m disagrees and skips 15m when 5m is low', () => {
+  const makeBars = (count, stepMs, startMs) => Array.from({ length: count }, (_, i) => {
+    const openTime = startMs + i * stepMs
+    const p = 1 + i * 0.001
+    return { openTime, closeTime: openTime + stepMs - 1, high: p + 0.002, low: p - 0.002, close: p }
+  })
+
+  function runScenario(buy5m, buy15m) {
+    const gas = sandbox()
+    gas.now = Date.parse('2026-12-31T09:45:10Z')
+    const snapTfs = []
+    const modelTfs = []
+    const inserts = []
+    gas.currentSession = () => ({
+      id: 'sess-v3', timeframe: '5m', initial_cash_usdt: '1000',
+      probability_threshold: '0.72', min_trade_fraction: '0.50', max_trade_fraction: '0.75',
+      minimum_trade_usdt: '5', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+      take_profit_percent: '0.02', trailing_stop_percent: '0.01', stop_loss_percent: '0.02',
+    })
+    gas.latestRun = () => null
+    gas.rankGainers = () => [{ symbol: 'ATOMUSDT', changePercent: 9.5 }]
+    gas.candleSnapshot = (_symbol, tf) => {
+      const actual = tf || '5m'
+      snapTfs.push(actual)
+      const step = actual === '15m' ? 900000 : 300000
+      const count = actual === '15m' ? 200 : 300
+      const open = Math.floor(gas.now / step) * step
+      return { bars: makeBars(count, step, open - (count - 1) * step), observedAt: gas.now }
+    }
+    gas.askDecisionModel = (_props, ind) => {
+      modelTfs.push(ind.timeframe)
+      const b = ind.timeframe === '15m' ? buy15m : buy5m
+      return { choice: b >= 0.5 ? 'BUY' : 'SELL', buy: b, sell: 1 - b, model: 'google/gemini-decision-2', cost: 0 }
+    }
+    gas.freshMarket = () => ({
+      baseAsset: 'ATOM', bid: gas.decimal('1.01'), ask: gas.decimal('1.012'), mark: gas.decimal('1.011'),
+      filterPrice: gas.decimal('1.011'), step: gas.decimal('0.01'), minQty: gas.decimal('0.01'),
+      maxQty: gas.decimal('100000'), minNotional: gas.decimal('5'), maxNotional: null,
+      observedAt: new Date(gas.now).toISOString(),
+    })
+    gas.insertRun = (_props, row) => inserts.push(row)
+    gas.runPaperTrader()
+    return { snapTfs, modelTfs, row: inserts[0] }
+  }
+
+  // Case 1: 5m = 73.6% + 15m = 47.3% -> blended 64.8% < 72% -> HOLD!
+  const trap = runScenario(0.736, 0.473)
+  assert.deepEqual(trap.snapTfs, ['5m', '15m'])
+  assert.deepEqual(trap.modelTfs, ['5m', '15m'])
+  assert.equal(trap.row.action, 'HOLD')
+  assert.equal(trap.row.indicators.mtf_checked, true)
+  assert.equal(trap.row.indicators.buy_probability_5m, 0.736)
+  assert.equal(trap.row.indicators.buy_probability_15m, 0.473)
+
+  // Case 2: 5m = 71.1% + 15m = 77.6% -> blended 73.3% >= 72% -> BUY!
+  const aligned = runScenario(0.711, 0.776)
+  assert.equal(aligned.row.action, 'BUY')
+  assert.equal(aligned.row.indicators.mtf_checked, true)
+
+  // Case 3: 5m = 45% (< 58% pruning floor) -> skips 15m completely!
+  const pruned = runScenario(0.45, 0.99)
+  assert.deepEqual(pruned.snapTfs, ['5m'])
+  assert.deepEqual(pruned.modelTfs, ['5m'])
+  assert.equal(pruned.row.action, 'HOLD')
+  assert.equal(pruned.row.indicators.mtf_checked, false)
+  assert.equal(pruned.row.indicators.buy_probability_15m, null)
+})

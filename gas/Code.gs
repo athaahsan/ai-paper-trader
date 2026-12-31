@@ -18,7 +18,9 @@
 //
 // Trigger & execution architecture (set manually in Apps Script -> Triggers: Every 1 minute):
 //   - Flat (asset == 0): evaluates #1 8h gainer + Gemini once per 5m candle (in-between 4 mins
-//     return via FLAT_SKIP_UNTIL).
+//     return via FLAT_SKIP_UNTIL). Uses a 2/3 (5m) + 1/3 (15m) weighted ensemble: only fetches
+//     15m candles and runs the 2nd Gemini call when 5m BUY probability can mathematically reach
+//     session.probability_threshold (upper-bound pruning saves ~85% of extra calls).
 //   - Holding (asset > 0): pair is locked (no rotation, no Gemini). Checks net PnL against
 //     +TP (or trailing TP once armed when trailing_stop_percent > 0) and -SL every 1m. Quiet
 //     mid-5m checks do not write DB rows (peak highs update HOLDING_STATE locally); 5m boundaries
@@ -26,12 +28,17 @@
 //     so they stay unique, sort strictly newest, and wait for the next 5m bar to hunt #1 again.
 const CONFIG = {
   TIMEFRAME: '5m',
+  CONFIRM_TIMEFRAME: '15m',
+  PRIMARY_WEIGHT: 2 / 3,
+  CONFIRM_WEIGHT: 1 / 3,
   RANK_WINDOW: '8h',
   EXCLUDED_CATEGORIES: ['stablecoins', 'tokenized-commodities'],
   CAP_CACHE_MS: 60 * 60 * 1000,
   MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
   BINANCE_URL: 'https://data-api.binance.vision',
   CANDLE_COUNT: 1000, // Binance's single-request maximum; helps long EMAs converge.
+  CONFIRM_CANDLE_COUNT: 500, // 500 x 15m (~5.2 days) converges 15m EMAs quickly.
+  CONFIRM_MIN_BARS: 150, // Minimum 15m bars (~37.5h) required for EMA100 + Wilder ADX/RSI.
 };
 
 // Constructor syntax also works with the Apps Script editor's parser.
@@ -239,17 +246,53 @@ function runPaperTrader() {
     let modelIndicators;
     try {
       if (snapshot.bars.length < 300) throw new Error('Fewer than 300 candles for ' + symbol);
-      modelIndicators = technicalPayload(snapshot.bars, symbol);
+      modelIndicators = technicalPayload(snapshot.bars, symbol, CONFIG.TIMEFRAME);
       // Save dashboard timing metadata without adding it to the model's input.
       Object.assign(indicators, modelIndicators);
     } catch (error) {
       throw stageError('indicator_failed', error);
     }
+    let primaryAnswer;
     try {
-      answer = askDecisionModel(props, modelIndicators);
+      primaryAnswer = askDecisionModel(props, modelIndicators);
+      answer = primaryAnswer;
     } catch (error) {
       throw error.code === 'invalid_model_response'
         ? error : stageError('model_failed', error);
+    }
+
+    // Multi-timeframe confirmation: 2/3 (5m) + 1/3 (15m).
+    // Upper-bound pruning: skip the 15m fetch & Gemini call if 5m BUY cannot mathematically reach threshold.
+    const thresholdNum = Number(session.probability_threshold);
+    indicators.mtf_timeframe = CONFIG.CONFIRM_TIMEFRAME;
+    indicators.mtf_weight_primary = r4(CONFIG.PRIMARY_WEIGHT);
+    indicators.mtf_weight_confirm = r4(CONFIG.CONFIRM_WEIGHT);
+    indicators.buy_probability_5m = r4(primaryAnswer.buy);
+    if (shouldConfirmHigherTimeframe(primaryAnswer.buy, thresholdNum)) {
+      let confirmIndicators;
+      try {
+        const confirmSnap = candleSnapshot(symbol, CONFIG.CONFIRM_TIMEFRAME);
+        if (confirmSnap.bars.length < CONFIG.CONFIRM_MIN_BARS) {
+          throw new Error(`Fewer than ${CONFIG.CONFIRM_MIN_BARS} ${CONFIG.CONFIRM_TIMEFRAME} candles for ${symbol}`);
+        }
+        confirmIndicators = technicalPayload(confirmSnap.bars, symbol, CONFIG.CONFIRM_TIMEFRAME);
+      } catch (error) {
+        throw stageError('indicator_failed', error);
+      }
+      let confirmAnswer;
+      try {
+        confirmAnswer = askDecisionModel(props, confirmIndicators);
+      } catch (error) {
+        throw error.code === 'invalid_model_response'
+          ? error : stageError('model_failed', error);
+      }
+      answer = blendDecisionAnswers(primaryAnswer, confirmAnswer);
+      indicators.mtf_checked = true;
+      indicators.buy_probability_15m = r4(confirmAnswer.buy);
+    } else {
+      indicators.mtf_checked = false;
+      indicators.buy_probability_15m = null;
+      indicators.mtf_skip_reason = 'below_primary_floor';
     }
 
     let market;
@@ -271,8 +314,11 @@ function runPaperTrader() {
       saveHoldingState(properties, session, symbol, entryAt, result.asset_after,
         result.notional_usdt, result.fill_price, null, Date.parse(candleCloseAt));
     }
+    const mtfNote = indicators.mtf_checked
+      ? ` [5m ${(indicators.buy_probability_5m * 100).toFixed(1)}% + ${CONFIG.CONFIRM_TIMEFRAME} ${(indicators.buy_probability_15m * 100).toFixed(1)}% -> ${(answer.buy * 100).toFixed(1)}%]`
+      : '';
     console.log(`${candleCloseAt} ${symbol} ${result.action}` +
-      (result.skip_reason ? ` (${result.skip_reason})` : ''));
+      (result.skip_reason ? ` (${result.skip_reason})` : '') + mtfNote);
   } catch (error) {
     if (session && candleCloseAt && balances && error.code &&
         ['indicator_failed', 'model_failed', 'invalid_model_response', 'market_data_failed'].includes(error.code)) {
@@ -839,17 +885,42 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
   return row;
 }
 
+function shouldConfirmHigherTimeframe(primaryBuy, threshold) {
+  if (!CONFIG.CONFIRM_TIMEFRAME || CONFIG.CONFIRM_TIMEFRAME === CONFIG.TIMEFRAME) return false;
+  if (!Number.isFinite(primaryBuy) || !Number.isFinite(threshold)) return false;
+  const minPrimaryBuy = (threshold - CONFIG.CONFIRM_WEIGHT) / CONFIG.PRIMARY_WEIGHT;
+  return primaryBuy >= minPrimaryBuy - 1e-12;
+}
+
+function blendDecisionAnswers(primary, confirm) {
+  const buy = Math.min(1, Math.max(0,
+    primary.buy * CONFIG.PRIMARY_WEIGHT + confirm.buy * CONFIG.CONFIRM_WEIGHT));
+  const sell = 1 - buy;
+  const cost = primary.cost === null || confirm.cost === null
+    ? null : primary.cost + confirm.cost;
+  return {
+    choice: buy >= sell ? 'BUY' : 'SELL',
+    buy: buy,
+    sell: sell,
+    model: primary.model || confirm.model || CONFIG.MODEL,
+    cost: cost,
+  };
+}
+
 function candleIntervalMs(timeframe) {
-  const intervals = { '5m': 300000, '15m': 900000 };
+  const intervals = { '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000 };
   if (!intervals[timeframe]) throw new Error('Unsupported timeframe: ' + timeframe);
   return intervals[timeframe];
 }
 
-function candleSnapshot(symbol) {
-  const interval = candleIntervalMs(CONFIG.TIMEFRAME);
+function candleSnapshot(symbol, timeframe) {
+  const tf = timeframe || CONFIG.TIMEFRAME;
+  const interval = candleIntervalMs(tf);
+  const limit = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_CANDLE_COUNT : CONFIG.CANDLE_COUNT;
+  const minBars = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_MIN_BARS : 300;
   for (let attempt = 0; attempt < 3; attempt++) {
     const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
-      `&interval=${CONFIG.TIMEFRAME}&limit=${CONFIG.CANDLE_COUNT}`);
+      `&interval=${tf}&limit=${limit}`);
     const observedAt = Date.now();
     if (!Array.isArray(raw)) throw new Error('Binance klines were not an array');
     const expectedOpen = Math.floor(observedAt / interval) * interval;
@@ -859,8 +930,8 @@ function candleSnapshot(symbol) {
       high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
     }));
     // A recent listing can identify the candle for a forced exit, even if
-    // it lacks the 300 bars required for indicators and a model decision.
-    if ((bars.length >= 300 || (attempt === 2 && bars.length > 0)) &&
+    // it lacks the bars required for indicators and a model decision.
+    if ((bars.length >= minBars || (attempt === 2 && bars.length > 0)) &&
         bars[bars.length - 1].openTime === expectedOpen &&
         bars.every(k => Number.isFinite(k.close) && Number.isFinite(k.high) &&
           Number.isFinite(k.low) && Number.isFinite(k.openTime) &&
@@ -871,7 +942,7 @@ function candleSnapshot(symbol) {
     }
     if (attempt < 2) Utilities.sleep(1500);
   }
-  throw new Error(`Latest ${CONFIG.TIMEFRAME} candle snapshot is unavailable`);
+  throw new Error(`Latest ${tf} candle snapshot is unavailable`);
 }
 
 function r4(value) {
@@ -1041,7 +1112,8 @@ function priceValue(value) {
   return Math.abs(value) >= 10000 ? r4(value) : Number(value.toPrecision(9));
 }
 
-function technicalPayload(bars, symbol) {
+function technicalPayload(bars, symbol, timeframe) {
+  const tf = timeframe || CONFIG.TIMEFRAME;
   const closes = bars.map(b => b.close);
   const highs = bars.map(b => b.high);
   const lows = bars.map(b => b.low);
@@ -1054,7 +1126,7 @@ function technicalPayload(bars, symbol) {
   const bands = calculateBollingerBands(closes, 20, 2);
   const { adx, plusDI, minusDI } = calculateADX(highs, lows, closes, 14);
   return {
-    source: 'binance', instrument: symbol, timeframe: CONFIG.TIMEFRAME,
+    source: 'binance', instrument: symbol, timeframe: tf,
     price_last_14: closes.slice(-14).map(priceValue),
     ema_20: priceValue(e20), ema_50: priceValue(e50), ema_100: priceValue(e100),
     price_vs_ema20_percent: r4((closes[last] - e20) / e20 * 100),
@@ -1075,9 +1147,10 @@ function technicalPayload(bars, symbol) {
 function askDecisionModel(props, indicators) {
   const symbol = indicators.instrument;
   const asset = symbol.slice(0, -4); // All selected pairs are quoted in USDT.
+  const tf = indicators.timeframe || CONFIG.TIMEFRAME;
   const state = {
     data_structure: 'Fields ending _last_N are chronological lists: oldest first, newest last.',
-    context: `Indicators derived from ${CONFIG.TIMEFRAME} Binance ${symbol} spot candles. ` +
+    context: `Indicators derived from ${tf} Binance ${symbol} spot candles. ` +
       'Use only the provided values.',
     field_descriptions: {
       price_last_14: 'Closing prices of the last 14 candles, oldest to newest.',

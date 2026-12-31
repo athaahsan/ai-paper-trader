@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, CandlestickChart, Clock3, Download, Layers3, Zap } from 'lucide-react'
 import { Hint } from './Controls'
 import { CoinIcon } from './Market'
-import { age, amount, baseAsset, dateTime, decimalText, durationText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, number, pairedTrades, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
+import { age, amount, baseAsset, dateTime, decimalText, durationText, exitTrigger, hasExit, isHoldingRun, isRunStale, livePositionPnl, money, mtfInfo, number, pairedTrades, percent, positionInfo, rankingWindow, reasonLabels, relativeLead, runTime, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function Badge({ action }) { return <span className={`badge ${String(action || 'waiting').toLowerCase()}`}>{action || 'WAITING'}</span> }
 export function Empty({ title, children, icon: Icon = Activity }) { return <div className="empty"><Icon size={30} strokeWidth={1.2} /><h3>{title}</h3><p>{children}</p></div> }
@@ -81,12 +81,21 @@ export function Decision({ run, session, quote, now, onDetails }) {
   const buy = number(run?.buy_probability), sell = number(run?.sell_probability)
   const threshold = number(session?.probability_threshold)
   const winning = buy !== null && sell !== null ? Math.max(buy, sell) : null
+  const mtf = mtfInfo(run)
+  const thresholdPct = threshold === null ? null : amount(threshold * 100, 2).replace(/\.?0+$/, '')
+  const thresholdNote = mtf?.checked && mtf.buy5m !== null && mtf.buy15m !== null
+    ? `5m ${(mtf.buy5m * 100).toFixed(1)}% (⅔) + ${mtf.timeframe} ${(mtf.buy15m * 100).toFixed(1)}% (⅓)${thresholdPct ? ` · ${thresholdPct}% to enter` : ''}`
+    : thresholdPct === null
+      ? 'Confidence threshold set by session'
+      : mtf && !mtf.checked
+        ? `${thresholdPct}% required · ${mtf.timeframe} skipped (5m below floor)`
+        : `${thresholdPct}% required to enter`
   const text = !run ? 'Waiting for the first decision.' : run.action === 'ERROR' ? reasonLabels[run.error_code] || 'This run could not complete.' : run.action === 'SKIP' ? reasonLabels[run.skip_reason] || 'Trade skipped by execution rules.' : run.action === 'HOLD' ? 'Neither signal reached the confidence threshold.' : `${amount(number(run.trade_fraction) * 100, 1)}% of ${run.action === 'BUY' ? 'available cash' : `${asset} holdings`} allocated.`
   return <section className="panel decision-panel">
     <div className="panel-heading"><h2><Zap size={17} /> Latest decision</h2><span className={`tiny-dot ${old || !run ? 'muted-dot' : ''}`} /></div>
-    <div className="decision-main"><div><span className="eyebrow">MODEL SIGNAL{run && ` · ${asset}`}</span><div className={`decision-word ${String(run?.selected_signal || '').toLowerCase()}`}>{run?.selected_signal || (run ? 'Unavailable' : 'Awaiting data')}{run?.selected_signal === 'BUY' ? <ArrowUpRight size={30} /> : run?.selected_signal === 'SELL' ? <ArrowDownLeft size={30} /> : null}</div></div><div className="decision-confidence">{winning === null ? '—' : `${(winning * 100).toFixed(1)}%`}<span>confidence</span></div></div>
-    <div className="confidence-bars">{[['Buy', buy], ['Sell', sell]].map(([label, value]) => <div className="confidence-row" key={label}><div><span>{label}</span><strong>{value === null ? '—' : `${(value * 100).toFixed(1)}%`}</strong></div><div className="confidence-track"><span className={label.toLowerCase()} style={{ width: `${(value ?? 0) * 100}%` }} />{threshold !== null && <Hint text={`${threshold * 100}% threshold`}><i style={{ left: `${threshold * 100}%` }} /></Hint>}</div></div>)}</div>
-    <div className="threshold-note"><span className="threshold-mark" />{threshold === null ? 'Confidence threshold set by session' : `${amount(threshold * 100, 0)}% required to enter`}</div>
+    <div className="decision-main"><div><span className="eyebrow">{mtf?.checked ? `MTF SIGNAL (5M + ${mtf.timeframe.toUpperCase()})` : 'MODEL SIGNAL'}{run && ` · ${asset}`}</span><div className={`decision-word ${String(run?.selected_signal || '').toLowerCase()}`}>{run?.selected_signal || (run ? 'Unavailable' : 'Awaiting data')}{run?.selected_signal === 'BUY' ? <ArrowUpRight size={30} /> : run?.selected_signal === 'SELL' ? <ArrowDownLeft size={30} /> : null}</div></div><div className="decision-confidence">{winning === null ? '—' : `${(winning * 100).toFixed(1)}%`}<span>{mtf?.checked ? 'blended' : 'confidence'}</span></div></div>
+    <div className="confidence-bars">{[['Buy', buy], ['Sell', sell]].map(([label, value]) => <div className="confidence-row" key={label}><div><span>{label}</span><strong>{value === null ? '—' : `${(value * 100).toFixed(1)}%`}</strong></div><div className="confidence-track"><span className={label.toLowerCase()} style={{ width: `${(value ?? 0) * 100}%` }} />{threshold !== null && <Hint text={`${thresholdPct}% threshold`}><i style={{ left: `${threshold * 100}%` }} /></Hint>}</div></div>)}</div>
+    <div className="threshold-note"><span className="threshold-mark" />{thresholdNote}</div>
     <div className="decision-result"><div><span className="muted">Outcome</span><Badge action={run?.action} /></div>{run?.rotation && <p className="rotation-note">{hasExit(run) ? `Sold all ${baseAsset(run.rotation.from_symbol)} for USDT.` : `Switched from ${baseAsset(run.rotation.from_symbol)} while flat.`} Evaluating {asset}.</p>}<p>{text}</p></div>
     <button className="decision-footer" onClick={() => run && onDetails(run)} disabled={!run}><span><Clock3 size={13} />{age(runTime(run), now)}{old ? ' · Awaiting update' : ''}</span><ArrowRight size={15} /></button>
   </section>
@@ -124,6 +133,7 @@ function exportRuns(runs) {
     'position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent', 'peak_net_pnl_percent',
     'trailing_armed', 'trailing_floor_percent', 'exit_trigger',
     'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent',
+    'mtf_checked', 'buy_probability_5m', 'buy_probability_15m',
     'top_gainers_window', 'switch_lead_threshold', 'leader_relative_lead', 'active_pair_rank', 'top_gainers']
   const text = [fields.join(','), ...runs.map(run => {
     const record = { ...run, decision_at: runTime(run), snapshot_at: run.indicators?.snapshot_at,
@@ -131,7 +141,8 @@ function exportRuns(runs) {
     for (const key of rotationFields) record['rotation_' + key] = run.rotation?.[key]
     for (const key of ['position_mode', 'entry_price', 'entry_usdt', 'net_pnl_usdt', 'net_pnl_percent',
       'peak_net_pnl_percent', 'trailing_armed', 'trailing_floor_percent',
-      'exit_trigger', 'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent']) record[key] = run.indicators?.[key]
+      'exit_trigger', 'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent',
+      'mtf_checked', 'buy_probability_5m', 'buy_probability_15m']) record[key] = run.indicators?.[key]
     record.top_gainers_window = rankingWindow(run)
     record.switch_lead_threshold = switchLeadThreshold(run)
     record.leader_relative_lead = relativeLead(run)
