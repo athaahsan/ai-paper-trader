@@ -88,7 +88,22 @@ export function topGainersList(run) {
 }
 
 export function rankingWindow(run) {
-  return run?.indicators?.top_gainers_window || (run?.indicators?.top_gainers_24h ? '24h' : null)
+  const raw = run?.indicators?.top_gainers_window || (run?.indicators?.top_gainers_24h ? '24h' : null)
+  return raw === '1d' ? '24h' : raw
+}
+
+export function rankingVolumePool(run) {
+  const value = number(run?.indicators?.top_gainers_volume_pool)
+  return value !== null && value > 0 ? value : null
+}
+
+export function compactVolume(value) {
+  const parsed = number(value)
+  if (parsed === null || parsed <= 0) return null
+  if (parsed >= 1e9) return `$${(parsed / 1e9).toFixed(parsed >= 1e10 ? 0 : 1)}B`
+  if (parsed >= 1e6) return `$${(parsed / 1e6).toFixed(parsed >= 1e8 ? 0 : 1)}M`
+  if (parsed >= 1e3) return `$${(parsed / 1e3).toFixed(0)}K`
+  return `$${parsed.toFixed(0)}`
 }
 
 export function switchLeadThreshold(run) {
@@ -199,7 +214,7 @@ export function modelInputs(run) {
   return Object.fromEntries(Object.entries(run?.indicators || {}).filter(([key]) =>
     ![
       'snapshot_at', 'candle_open_at', 'last_candle_is_closed',
-      'top_gainers', 'top_gainers_window', 'top_gainers_24h',
+      'top_gainers', 'top_gainers_window', 'top_gainers_24h', 'top_gainers_volume_pool',
       'switch_lead_threshold', 'leader_relative_lead',
       'active_pair_rank', 'active_pair_change_percent', 'active_pair_market_cap_rank',
       'position_mode', 'entry_usdt', 'entry_price', 'entry_at',

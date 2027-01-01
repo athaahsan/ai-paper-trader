@@ -1,5 +1,5 @@
 import { CircleHelp, Code2, Database, ShieldCheck, SlidersHorizontal, Zap } from 'lucide-react'
-import { amount, baseAsset, candleStatus, dateTime, decimalText, feeSummary, inputTime, isHoldingRun, modelInputs, modelName, money, number, rankingWindow } from '../lib/portfolio'
+import { amount, baseAsset, candleStatus, dateTime, decimalText, feeSummary, inputTime, isHoldingRun, modelInputs, modelName, money, number, rankingVolumePool, rankingWindow } from '../lib/portfolio'
 import { Empty } from './Panels'
 
 const indicatorLabels = {
@@ -34,7 +34,8 @@ export function Strategy({ session, run }) {
   const tpLabel = amount(tp * 100, 2).replace(/\.?0+$/, '')
   const trailLabel = amount(trail * 100, 2).replace(/\.?0+$/, '')
   const slLabel = amount(sl * 100, 2).replace(/\.?0+$/, '')
-  const windowLabel = rankingWindow(run) || '8h'
+  const windowLabel = rankingWindow(run) || '24h'
+  const volumePool = rankingVolumePool(run) || 20
   const buyRange = min === null || max === null ? '20–50%' : `${amount(min * 100, 0)}–${amount(max * 100, 0)}%`
   const thresholdLabel = threshold === null ? null : amount(threshold * 100, 2).replace(/\.?0+$/, '')
   const exitSummary = trail > 0
@@ -48,9 +49,9 @@ export function Strategy({ session, run }) {
     : `The minute net PnL reaches +${tpLabel}% (Take Profit) or −${slLabel}% (Stop Loss), GAS sells 100% of the held position at the fresh bid with zero leftover dust and unlocks the portfolio at the next ${session?.timeframe || '5m'} candle.`
   const activePair = run?.symbol ? (baseAsset(run.symbol) ? `${baseAsset(run.symbol)} / USDT` : run.symbol) : 'Awaiting first run'
   return <div className="strategy-grid"><section className="panel strategy-flow"><div className="panel-heading"><h2>How a decision becomes a trade</h2><Zap size={17} /></div>{[
-    ['01', 'Pick #1 when flat', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (excluding stablecoins and tokenized commodities), ranks available Binance Spot USDT pairs by their rolling ${windowLabel} gain, and selects the current #1 leader.`],
-    ['02', 'Read the market', `Google Apps Script calculates technical indicators from ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles, including the current forming candle at capture time. At least 300 candles are required.`],
-    ['03', 'Ask Gemini (5m + 15m)', thresholdLabel === null ? 'Gemini evaluates 5m and 15m technical indicators and blends them (⅔ 5m + ⅓ 15m).' : `Gemini first scores the 5m technical indicators. Whenever 5m BUY can mathematically reach ${thresholdLabel}%, GAS fetches live 15m candles, runs a 2nd Gemini call, and blends ⅔ (5m) + ⅓ (15m). A blended BUY must reach ${thresholdLabel}% confidence; otherwise the portfolio stays in USDT.`],
+    ['01', 'Filter Top-20 volume → Top 3 gainers', `When the portfolio is 100% in USDT, each run takes CoinGecko’s top 100 by market cap (excluding stablecoins and tokenized commodities), keeps only the top ${volumePool} Binance Spot USDT pairs by ${windowLabel} USDT volume, and sorts them by ${windowLabel} gain to shortlist #1, #2, and #3.`],
+    ['02', 'Read all 3 markets in parallel', `Google Apps Script downloads ${session?.timeframe ? `${session.timeframe} ` : ''}Binance spot candles for all 3 podium coins in parallel (including the forming candle at capture time) and calculates their technical indicators. At least 300 candles are required.`],
+    ['03', 'Scan Top 3 with Gemini (5m + 15m)', thresholdLabel === null ? 'Gemini evaluates 5m and 15m technical indicators across the top 3 gainers in parallel and blends them (⅔ 5m + ⅓ 15m).' : `Gemini scores all 3 coins’ 5m indicators in parallel. For any coin whose 5m BUY can mathematically reach ${thresholdLabel}%, GAS fetches live 15m candles in parallel, runs a 2nd Gemini call, and blends ⅔ (5m) + ⅓ (15m). The highest BUY score wins and buys if >= ${thresholdLabel}%; otherwise the portfolio stays in USDT.`],
     ['04', 'Size one buy & lock pair', `A qualifying BUY spends ${buyRange} of available cash (scaled by confidence) at a fresh ask and deducts the buy fee. Once holding, pair rotation and extra buys are disabled until the position closes.`],
     ['05', 'Track net PnL every 1m', `While holding, GAS skips ranking and Gemini, checks a fresh Binance bid every 1m, and computes exact net PnL against the opening buy cost after both buy and sell fees (logging HOLD snapshots every ${session?.timeframe || '5m'}).`],
     ['06', exitTitle, exitDescription],

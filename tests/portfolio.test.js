@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  baseAsset, coinIconUrls, costTotals, decimalText, durationText, equityPoints, exitTrigger, feeSummary,
+  baseAsset, coinIconUrls, compactVolume, costTotals, decimalText, durationText, equityPoints, exitTrigger, feeSummary,
   isHoldingRun, livePositionPnl, marketQuote, modelInputs, modelName, pairedTrades, portfolio, positionInfo,
-  rankingWindow, relativeLead, switchLeadThreshold, topGainersList, tradeCount, unitPrice,
+  rankingVolumePool, rankingWindow, relativeLead, switchLeadThreshold, topGainersList, tradeCount, unitPrice,
 } from '../src/lib/portfolio.js'
 
 const session = { initial_cash_usdt: '1000' }
@@ -63,6 +63,7 @@ test('ranking and timing metadata stay outside model inputs', () => {
     top_gainers: [{ symbol: 'PUMPUSDT', change_percent: 4 }],
     top_gainers_window: '8h',
     top_gainers_24h: [],
+    top_gainers_volume_pool: 20,
     switch_lead_threshold: 0.05,
     leader_relative_lead: 0.0424,
     active_pair_rank: 4,
@@ -84,6 +85,12 @@ test('ranking and timing metadata stay outside model inputs', () => {
   assert.deepEqual(modelInputs({ indicators }), {})
   assert.deepEqual(modelInputs({ indicators: { ...indicators, ema_20: 1e-8 } }), { ema_20: 1e-8 })
   assert.equal(rankingWindow({ indicators }), '8h')
+  assert.equal(rankingWindow({ indicators: { top_gainers_window: '1d' } }), '24h')
+  assert.equal(rankingVolumePool({ indicators }), 20)
+  assert.equal(compactVolume(1_100_000_000), '$1.1B')
+  assert.equal(compactVolume(59_420_000), '$59.4M')
+  assert.equal(compactVolume(450_000), '$450K')
+  assert.equal(compactVolume(0), null)
   assert.equal(switchLeadThreshold({ indicators }), 0.05)
   assert.equal(relativeLead({ indicators }), 0.0424)
   assert.equal(topGainersList({ indicators })[0].symbol, 'PUMPUSDT')

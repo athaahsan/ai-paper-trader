@@ -17,21 +17,24 @@
 //                         a SELL. Both caches auto-expire every 5m (peak survives 5m rollover).
 //
 // Trigger & execution architecture (set manually in Apps Script -> Triggers: Every 1 minute):
-//   - Flat (asset == 0): evaluates #1 8h gainer + Gemini once per 5m candle (in-between 4 mins
-//     return via FLAT_SKIP_UNTIL). Uses a 2/3 (5m) + 1/3 (15m) weighted ensemble: only fetches
-//     15m candles and runs the 2nd Gemini call when 5m BUY probability can mathematically reach
-//     session.probability_threshold (upper-bound pruning saves ~85% of extra calls).
+//   - Flat (asset == 0): keeps the Top 20 by 24h USDT volume inside CoinGecko Top 100, sorts
+//     them by 24h % gain, and evaluates #1/#2/#3 in parallel via UrlFetchApp.fetchAll() once per
+//     5m candle (in-between 4 mins return via FLAT_SKIP_UNTIL). Uses a 2/3 (5m) + 1/3 (15m)
+//     weighted ensemble with upper-bound pruning, picks the highest blended BUY score, and buys
+//     if >= session.probability_threshold.
 //   - Holding (asset > 0): pair is locked (no rotation, no Gemini). Checks net PnL against
 //     +TP (or trailing TP once armed when trailing_stop_percent > 0) and -SL every 1m. Quiet
 //     mid-5m checks do not write DB rows (peak highs update HOLDING_STATE locally); 5m boundaries
 //     always log a HOLD/SELL snapshot. Mid-5m exits write immediately with candle_close_at = prev + 1ms
-//     so they stay unique, sort strictly newest, and wait for the next 5m bar to hunt #1 again.
+//     so they stay unique, sort strictly newest, and wait for the next 5m bar to hunt again.
 const CONFIG = {
   TIMEFRAME: '5m',
   CONFIRM_TIMEFRAME: '15m',
   PRIMARY_WEIGHT: 2 / 3,
   CONFIRM_WEIGHT: 1 / 3,
-  RANK_WINDOW: '8h',
+  RANK_WINDOW: '1d',
+  VOLUME_POOL_SIZE: 20, // Keep Top 20 most-traded coins (24h USDT quoteVolume) before sorting by gain.
+  SCAN_TOP_N: 3, // Evaluate #1, #2, #3 gainers in parallel when flat and pick the best BUY setup.
   EXCLUDED_CATEGORIES: ['stablecoins', 'tokenized-commodities'],
   CAP_CACHE_MS: 60 * 60 * 1000,
   MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
@@ -206,11 +209,11 @@ function runPaperTrader() {
       return;
     }
 
-    // Flat branch: always inspect the current #1 gainer and ask Gemini for a BUY entry.
+    // Flat branch: rank Top-20 volume leaders by 24h gain and scan #1/#2/#3 in parallel.
     const symbolInfo = new Map();
     const ranked = rankGainers(props.coinGeckoKey, symbolInfo);
-    const leaders = ranked.slice(0, 3);
-    symbol = ranked[0].symbol;
+    const leaders = ranked.slice(0, CONFIG.SCAN_TOP_N);
+    symbol = leaders[0].symbol;
     if (latest && symbol !== latest.symbol) {
       rotation = {
         from_symbol: latest.symbol,
@@ -220,82 +223,213 @@ function runPaperTrader() {
       };
     }
 
-    let snapshot;
-    try {
-      snapshot = candleSnapshot(symbol);
-      const last = snapshot.bars[snapshot.bars.length - 1];
-      // This identifies the candle's scheduled end, even before it has closed.
-      candleCloseAt = new Date(last.closeTime + 1).toISOString();
-      indicators = {
-        top_gainers: leaders,
-        top_gainers_window: CONFIG.RANK_WINDOW,
-        position_mode: 'flat',
-        take_profit_percent: Number(session.take_profit_percent),
-        trailing_stop_percent: Number(session.trailing_stop_percent || 0),
-        stop_loss_percent: Number(session.stop_loss_percent),
-        snapshot_at: new Date(snapshot.observedAt).toISOString(),
-        candle_open_at: new Date(last.openTime).toISOString(),
-        last_candle_is_closed: last.closeTime + 1 <= snapshot.observedAt,
-      };
-    } catch (error) {
-      // A failed candle fetch has no trustworthy candle identity to record.
-      throw new Error('Could not load the latest Binance candle: ' + error.message);
+    const candidates = leaders.map((leader, index) => ({
+      rank: index + 1,
+      leader: leader,
+      symbol: leader.symbol,
+      snapshot5m: null,
+      modelIndicators5m: null,
+      primaryAnswer: null,
+      confirmIndicators: null,
+      confirmAnswer: null,
+      finalAnswer: null,
+      mtfChecked: false,
+      mtfSkipReason: null,
+      error: null,
+    }));
+
+    const snaps5m = candleSnapshotsBatch(candidates.map(c => c.symbol), CONFIG.TIMEFRAME);
+    let primarySnap = null;
+    let firstSnapError = null;
+    for (let i = 0; i < candidates.length; i++) {
+      if (snaps5m[i].ok) {
+        candidates[i].snapshot5m = snaps5m[i].data;
+        if (!primarySnap) primarySnap = snaps5m[i].data;
+      } else {
+        candidates[i].error = snaps5m[i].error;
+        if (!firstSnapError) firstSnapError = snaps5m[i].error;
+      }
     }
+    if (!primarySnap) {
+      // A failed candle fetch across all podium coins has no trustworthy candle identity to record.
+      throw new Error('Could not load the latest Binance candle: ' + (firstSnapError ? firstSnapError.message : 'unavailable'));
+    }
+
+    const refLast = primarySnap.bars[primarySnap.bars.length - 1];
+    candleCloseAt = new Date(refLast.closeTime + 1).toISOString();
+    indicators = {
+      top_gainers: leaders,
+      top_gainers_window: CONFIG.RANK_WINDOW,
+      top_gainers_volume_pool: CONFIG.VOLUME_POOL_SIZE,
+      position_mode: 'flat',
+      take_profit_percent: Number(session.take_profit_percent),
+      trailing_stop_percent: Number(session.trailing_stop_percent || 0),
+      stop_loss_percent: Number(session.stop_loss_percent),
+      snapshot_at: new Date(primarySnap.observedAt).toISOString(),
+      candle_open_at: new Date(refLast.openTime).toISOString(),
+      last_candle_is_closed: refLast.closeTime + 1 <= primarySnap.observedAt,
+    };
     if (latest && Date.parse(latest.candle_close_at) >= Date.parse(candleCloseAt)) return;
 
-    let modelIndicators;
-    try {
-      if (snapshot.bars.length < 300) throw new Error('Fewer than 300 candles for ' + symbol);
-      modelIndicators = technicalPayload(snapshot.bars, symbol, CONFIG.TIMEFRAME);
-      // Save dashboard timing metadata without adding it to the model's input.
-      Object.assign(indicators, modelIndicators);
-    } catch (error) {
-      throw stageError('indicator_failed', error);
+    // Build 5m technical payloads for every podium coin that has >= 300 bars aligned to this candle.
+    let firstIndError = null;
+    const ready5m = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      if (!c.snapshot5m) continue;
+      try {
+        const lastBar = c.snapshot5m.bars[c.snapshot5m.bars.length - 1];
+        if (new Date(lastBar.closeTime + 1).toISOString() !== candleCloseAt) {
+          throw new Error('Mismatched 5m candle timestamp for ' + c.symbol);
+        }
+        if (c.snapshot5m.bars.length < 300) throw new Error('Fewer than 300 candles for ' + c.symbol);
+        c.modelIndicators5m = technicalPayload(c.snapshot5m.bars, c.symbol, CONFIG.TIMEFRAME);
+        ready5m.push(c);
+      } catch (error) {
+        c.error = stageError('indicator_failed', error);
+        if (!firstIndError) firstIndError = c.error;
+      }
     }
-    let primaryAnswer;
-    try {
-      primaryAnswer = askDecisionModel(props, modelIndicators);
-      answer = primaryAnswer;
-    } catch (error) {
-      throw error.code === 'invalid_model_response'
-        ? error : stageError('model_failed', error);
+    if (!ready5m.length) {
+      throw firstIndError || stageError('indicator_failed', new Error('No podium coins had enough 5m candles'));
+    }
+
+    // Ask Gemini (5m) for all ready podium coins in parallel.
+    const primaryResults = askDecisionModelsBatch(props, ready5m.map(c => c.modelIndicators5m));
+    let totalCost = 0;
+    let costUnknown = false;
+    function addCost(cost) {
+      if (cost === null || cost === undefined) costUnknown = true;
+      else totalCost += cost;
+    }
+    let firstModelError = null;
+    const scored5m = [];
+    for (let i = 0; i < ready5m.length; i++) {
+      const c = ready5m[i];
+      if (primaryResults[i].ok) {
+        c.primaryAnswer = primaryResults[i].data;
+        addCost(c.primaryAnswer.cost);
+        scored5m.push(c);
+      } else {
+        const err = primaryResults[i].error;
+        if (err && err.openrouterCostUsd !== undefined) addCost(err.openrouterCostUsd);
+        c.error = err && err.code === 'invalid_model_response' ? err : stageError('model_failed', err);
+        if (!firstModelError) firstModelError = c.error;
+      }
+    }
+    if (!scored5m.length) {
+      throw firstModelError || stageError('model_failed', new Error('All 5m model requests failed'));
     }
 
     // Multi-timeframe confirmation: 2/3 (5m) + 1/3 (15m).
-    // Upper-bound pruning: skip the 15m fetch & Gemini call if 5m BUY cannot mathematically reach threshold.
+    // Upper-bound pruning: only fetch 15m candles & call Gemini for coins that can mathematically reach threshold.
     const thresholdNum = Number(session.probability_threshold);
-    indicators.mtf_timeframe = CONFIG.CONFIRM_TIMEFRAME;
-    indicators.mtf_weight_primary = r4(CONFIG.PRIMARY_WEIGHT);
-    indicators.mtf_weight_confirm = r4(CONFIG.CONFIRM_WEIGHT);
-    indicators.buy_probability_5m = r4(primaryAnswer.buy);
-    if (shouldConfirmHigherTimeframe(primaryAnswer.buy, thresholdNum)) {
-      let confirmIndicators;
-      try {
-        const confirmSnap = candleSnapshot(symbol, CONFIG.CONFIRM_TIMEFRAME);
-        if (confirmSnap.bars.length < CONFIG.CONFIRM_MIN_BARS) {
-          throw new Error(`Fewer than ${CONFIG.CONFIRM_MIN_BARS} ${CONFIG.CONFIRM_TIMEFRAME} candles for ${symbol}`);
-        }
-        confirmIndicators = technicalPayload(confirmSnap.bars, symbol, CONFIG.CONFIRM_TIMEFRAME);
-      } catch (error) {
-        throw stageError('indicator_failed', error);
+    const mtfQueue = [];
+    for (let i = 0; i < scored5m.length; i++) {
+      const c = scored5m[i];
+      if (shouldConfirmHigherTimeframe(c.primaryAnswer.buy, thresholdNum)) {
+        mtfQueue.push(c);
+      } else {
+        c.finalAnswer = c.primaryAnswer;
+        c.mtfChecked = false;
+        c.mtfSkipReason = 'below_primary_floor';
       }
-      let confirmAnswer;
-      try {
-        confirmAnswer = askDecisionModel(props, confirmIndicators);
-      } catch (error) {
-        throw error.code === 'invalid_model_response'
-          ? error : stageError('model_failed', error);
-      }
-      answer = blendDecisionAnswers(primaryAnswer, confirmAnswer);
-      indicators.mtf_checked = true;
-      indicators.buy_probability_15m = r4(confirmAnswer.buy);
-      indicators.mtf_indicators = confirmIndicators;
-    } else {
-      indicators.mtf_checked = false;
-      indicators.buy_probability_15m = null;
-      indicators.mtf_indicators = null;
-      indicators.mtf_skip_reason = 'below_primary_floor';
     }
+
+    let firstMtfError = null;
+    if (mtfQueue.length) {
+      const snaps15m = candleSnapshotsBatch(mtfQueue.map(c => c.symbol), CONFIG.CONFIRM_TIMEFRAME);
+      const ready15m = [];
+      for (let i = 0; i < mtfQueue.length; i++) {
+        const c = mtfQueue[i];
+        try {
+          if (!snaps15m[i].ok) throw snaps15m[i].error;
+          const confirmSnap = snaps15m[i].data;
+          if (confirmSnap.bars.length < CONFIG.CONFIRM_MIN_BARS) {
+            throw new Error(`Fewer than ${CONFIG.CONFIRM_MIN_BARS} ${CONFIG.CONFIRM_TIMEFRAME} candles for ${c.symbol}`);
+          }
+          c.confirmIndicators = technicalPayload(confirmSnap.bars, c.symbol, CONFIG.CONFIRM_TIMEFRAME);
+          ready15m.push(c);
+        } catch (error) {
+          c.error = stageError('indicator_failed', error);
+          if (!firstMtfError) firstMtfError = c.error;
+        }
+      }
+      if (ready15m.length) {
+        const confirmResults = askDecisionModelsBatch(props, ready15m.map(c => c.confirmIndicators));
+        for (let i = 0; i < ready15m.length; i++) {
+          const c = ready15m[i];
+          if (confirmResults[i].ok) {
+            c.confirmAnswer = confirmResults[i].data;
+            addCost(c.confirmAnswer.cost);
+            c.finalAnswer = blendDecisionAnswers(c.primaryAnswer, c.confirmAnswer);
+            c.mtfChecked = true;
+          } else {
+            const err = confirmResults[i].error;
+            if (err && err.openrouterCostUsd !== undefined) addCost(err.openrouterCostUsd);
+            c.error = err && err.code === 'invalid_model_response' ? err : stageError('model_failed', err);
+            if (!firstMtfError) firstMtfError = c.error;
+          }
+        }
+      }
+    }
+
+    // Pick the completed podium coin with the highest BUY score (tie-break by podium rank #1 > #2 > #3).
+    const completed = scored5m.filter(c => c.finalAnswer !== null);
+    if (!completed.length) {
+      throw firstMtfError || stageError('model_failed', new Error('15m confirmation failed for all qualifying coins'));
+    }
+    completed.sort((a, b) => b.finalAnswer.buy - a.finalAnswer.buy || a.rank - b.rank);
+    const selected = completed[0];
+    symbol = selected.symbol;
+    rotation = latest && symbol !== latest.symbol ? {
+      from_symbol: latest.symbol,
+      cash_before: formatDecimal(balances.cash),
+      quantity: '0',
+      cash_after: formatDecimal(balances.cash),
+    } : null;
+
+    const selLast = selected.snapshot5m.bars[selected.snapshot5m.bars.length - 1];
+    const candBySymbol = new Map(candidates.map(c => [c.symbol, c]));
+    indicators = {
+      top_gainers: leaders.map(l => {
+        const c = candBySymbol.get(l.symbol);
+        return {
+          symbol: l.symbol,
+          change_percent: l.change_percent,
+          quote_volume_usdt: l.quote_volume_usdt,
+          market_cap_rank: l.market_cap_rank,
+          buy_probability: c && c.finalAnswer ? r4(c.finalAnswer.buy) : null,
+          buy_probability_5m: c && c.primaryAnswer ? r4(c.primaryAnswer.buy) : null,
+          buy_probability_15m: c && c.confirmAnswer ? r4(c.confirmAnswer.buy) : null,
+          mtf_checked: Boolean(c && c.mtfChecked),
+        };
+      }),
+      top_gainers_window: CONFIG.RANK_WINDOW,
+      top_gainers_volume_pool: CONFIG.VOLUME_POOL_SIZE,
+      position_mode: 'flat',
+      take_profit_percent: Number(session.take_profit_percent),
+      trailing_stop_percent: Number(session.trailing_stop_percent || 0),
+      stop_loss_percent: Number(session.stop_loss_percent),
+      snapshot_at: new Date(selected.snapshot5m.observedAt).toISOString(),
+      candle_open_at: new Date(selLast.openTime).toISOString(),
+      last_candle_is_closed: selLast.closeTime + 1 <= selected.snapshot5m.observedAt,
+      mtf_timeframe: CONFIG.CONFIRM_TIMEFRAME,
+      mtf_weight_primary: r4(CONFIG.PRIMARY_WEIGHT),
+      mtf_weight_confirm: r4(CONFIG.CONFIRM_WEIGHT),
+      buy_probability_5m: r4(selected.primaryAnswer.buy),
+      mtf_checked: selected.mtfChecked,
+      buy_probability_15m: selected.mtfChecked ? r4(selected.confirmAnswer.buy) : null,
+      mtf_indicators: selected.mtfChecked ? selected.confirmIndicators : null,
+    };
+    if (!selected.mtfChecked && selected.mtfSkipReason) {
+      indicators.mtf_skip_reason = selected.mtfSkipReason;
+    }
+    // Save dashboard timing metadata without adding it to the model's input.
+    Object.assign(indicators, selected.modelIndicators5m);
+    answer = Object.assign({}, selected.finalAnswer, {
+      cost: costUnknown ? null : totalCost,
+    });
 
     let market;
     try {
@@ -319,8 +453,13 @@ function runPaperTrader() {
     const mtfNote = indicators.mtf_checked
       ? ` [5m ${(indicators.buy_probability_5m * 100).toFixed(1)}% + ${CONFIG.CONFIRM_TIMEFRAME} ${(indicators.buy_probability_15m * 100).toFixed(1)}% -> ${(answer.buy * 100).toFixed(1)}%]`
       : '';
+    const scanNote = indicators.top_gainers.length > 1
+      ? ' [scan: ' + indicators.top_gainers.map(g =>
+          `${g.symbol.slice(0, -4)} ${g.buy_probability === null ? 'err' : (g.buy_probability * 100).toFixed(1) + '%'}`
+        ).join(' | ') + ']'
+      : '';
     console.log(`${candleCloseAt} ${symbol} ${result.action}` +
-      (result.skip_reason ? ` (${result.skip_reason})` : '') + mtfNote);
+      (result.skip_reason ? ` (${result.skip_reason})` : '') + mtfNote + scanNote);
   } catch (error) {
     if (session && candleCloseAt && balances && error.code &&
         ['indicator_failed', 'model_failed', 'invalid_model_response', 'market_data_failed'].includes(error.code)) {
@@ -480,8 +619,7 @@ function readSecrets() {
   return result;
 }
 
-function requestJson(url, options) {
-  const response = UrlFetchApp.fetch(url, Object.assign({ muteHttpExceptions: true }, options || {}));
+function parseJsonResponse(response) {
   const status = response.getResponseCode();
   if (status === 429) {
     const error = new Error('HTTP 429: rate limit reached');
@@ -504,6 +642,29 @@ function requestJson(url, options) {
   return data;
 }
 
+function requestJson(url, options) {
+  const response = UrlFetchApp.fetch(url, Object.assign({ muteHttpExceptions: true }, options || {}));
+  return parseJsonResponse(response);
+}
+
+function requestJsonBatch(requests) {
+  if (!requests.length) return [];
+  if (requests.length === 1 || typeof UrlFetchApp === 'undefined' ||
+      typeof UrlFetchApp.fetchAll !== 'function') {
+    return requests.map(req => {
+      try { return { ok: true, data: requestJson(req.url, req.options) }; }
+      catch (error) { return { ok: false, error: error }; }
+    });
+  }
+  const responses = UrlFetchApp.fetchAll(requests.map(req =>
+    Object.assign({ url: req.url, muteHttpExceptions: true }, req.options || {})
+  ));
+  return responses.map(response => {
+    try { return { ok: true, data: parseJsonResponse(response) }; }
+    catch (error) { return { ok: false, error: error }; }
+  });
+}
+
 function binanceJson(path) {
   const url = CONFIG.BINANCE_URL + path;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -514,6 +675,27 @@ function binanceJson(path) {
       Utilities.sleep(500);
     }
   }
+}
+
+function binanceJsonBatch(paths) {
+  const results = new Array(paths.length);
+  let pending = paths.map((_, idx) => idx);
+  for (let attempt = 0; attempt < 3 && pending.length; attempt++) {
+    const batch = requestJsonBatch(pending.map(idx => ({ url: CONFIG.BINANCE_URL + paths[idx] })));
+    const nextPending = [];
+    for (let i = 0; i < pending.length; i++) {
+      const idx = pending[i];
+      const res = batch[i];
+      if (!res.ok && (res.error.status === 418 || res.error.status === 429) && attempt < 2) {
+        nextPending.push(idx);
+      } else {
+        results[idx] = res;
+      }
+    }
+    pending = nextPending;
+    if (pending.length) Utilities.sleep(500);
+  }
+  return results;
 }
 
 function supabaseRequest(props, table, query, method, body) {
@@ -711,17 +893,39 @@ function rankGainers(coinGeckoKey, symbolMap) {
   const symbols = encodeURIComponent(JSON.stringify(pairs.map(p => p.symbol)));
   const tickers = binanceJson(`/api/v3/ticker?symbols=${symbols}&windowSize=${encodeURIComponent(windowSize)}`);
   if (!Array.isArray(tickers)) throw new Error('Binance ranking data unavailable');
-  const changes = new Map(tickers.map(t => [t.symbol, t.priceChangePercent]));
-  const ranked = pairs.map(pair => {
-    const raw = changes.get(pair.symbol);
-    if (typeof raw !== 'string' || !raw.trim() || !Number.isFinite(Number(raw))) {
+  const tickerBySymbol = new Map(tickers.map(t => [t.symbol, t]));
+  const items = pairs.map(pair => {
+    const ticker = tickerBySymbol.get(pair.symbol);
+    const rawPct = ticker && ticker.priceChangePercent;
+    const rawVol = ticker && ticker.quoteVolume;
+    if (typeof rawPct !== 'string' || !rawPct.trim() || !Number.isFinite(Number(rawPct))) {
       throw new Error(`Missing ${windowSize} change for ${pair.symbol}`);
     }
-    return { symbol: pair.symbol, change_percent: Number(raw), market_cap_rank: ranks.get(pair.baseAsset) };
+    const vol = typeof rawVol === 'string' && rawVol.trim() && Number.isFinite(Number(rawVol)) && Number(rawVol) >= 0
+      ? Math.round(Number(rawVol)) : 0;
+    return {
+      symbol: pair.symbol,
+      change_percent: Number(rawPct),
+      quote_volume_usdt: vol,
+      market_cap_rank: ranks.get(pair.baseAsset),
+    };
   });
-  ranked.sort((a, b) => b.change_percent - a.change_percent ||
-    (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
-  return ranked;
+  // Stage 1 (crowd filter): keep Top N most-traded coins by quoteVolume in the window.
+  let pool = items;
+  if (CONFIG.VOLUME_POOL_SIZE > 0 && items.length > CONFIG.VOLUME_POOL_SIZE) {
+    pool = items.slice().sort((a, b) =>
+      b.quote_volume_usdt - a.quote_volume_usdt ||
+      a.market_cap_rank - b.market_cap_rank ||
+      (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0)
+    ).slice(0, CONFIG.VOLUME_POOL_SIZE);
+  }
+  // Stage 2 (momentum filter): sort the liquid pool by rolling gain descending.
+  pool.sort((a, b) =>
+    b.change_percent - a.change_percent ||
+    b.quote_volume_usdt - a.quote_volume_usdt ||
+    (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0)
+  );
+  return pool;
 }
 
 function topGainers(coinGeckoKey, symbolMap) {
@@ -915,36 +1119,88 @@ function candleIntervalMs(timeframe) {
   return intervals[timeframe];
 }
 
-function candleSnapshot(symbol, timeframe) {
+function parseCandleSnapshot(raw, observedAt, timeframe, allowShort) {
   const tf = timeframe || CONFIG.TIMEFRAME;
   const interval = candleIntervalMs(tf);
-  const limit = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_CANDLE_COUNT : CONFIG.CANDLE_COUNT;
   const minBars = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_MIN_BARS : 300;
+  if (!Array.isArray(raw)) throw new Error('Binance klines were not an array');
+  const expectedOpen = Math.floor(observedAt / interval) * interval;
+  // Binance's final kline is the current candle; include its OHLC snapshot.
+  const bars = raw.map(k => ({
+    openTime: Number(k[0]), closeTime: Number(k[6]),
+    high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
+  }));
+  // A recent listing can identify the candle for a forced exit, even if
+  // it lacks the bars required for indicators and a model decision.
+  if ((bars.length >= minBars || (allowShort && bars.length > 0)) &&
+      bars[bars.length - 1].openTime === expectedOpen &&
+      bars.every(k => Number.isFinite(k.close) && Number.isFinite(k.high) &&
+        Number.isFinite(k.low) && Number.isFinite(k.openTime) &&
+        k.low > 0 && k.high >= k.low && k.close >= k.low && k.close <= k.high &&
+        k.closeTime === k.openTime + interval - 1) &&
+      bars.every((k, i) => i === 0 || k.openTime === bars[i - 1].openTime + interval)) {
+    return { bars: bars, observedAt: observedAt };
+  }
+  return null;
+}
+
+function candleSnapshot(symbol, timeframe) {
+  const tf = timeframe || CONFIG.TIMEFRAME;
+  const limit = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_CANDLE_COUNT : CONFIG.CANDLE_COUNT;
   for (let attempt = 0; attempt < 3; attempt++) {
     const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
       `&interval=${tf}&limit=${limit}`);
-    const observedAt = Date.now();
-    if (!Array.isArray(raw)) throw new Error('Binance klines were not an array');
-    const expectedOpen = Math.floor(observedAt / interval) * interval;
-    // Binance's final kline is the current candle; include its OHLC snapshot.
-    const bars = raw.map(k => ({
-      openTime: Number(k[0]), closeTime: Number(k[6]),
-      high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
-    }));
-    // A recent listing can identify the candle for a forced exit, even if
-    // it lacks the bars required for indicators and a model decision.
-    if ((bars.length >= minBars || (attempt === 2 && bars.length > 0)) &&
-        bars[bars.length - 1].openTime === expectedOpen &&
-        bars.every(k => Number.isFinite(k.close) && Number.isFinite(k.high) &&
-          Number.isFinite(k.low) && Number.isFinite(k.openTime) &&
-          k.low > 0 && k.high >= k.low && k.close >= k.low && k.close <= k.high &&
-          k.closeTime === k.openTime + interval - 1) &&
-        bars.every((k, i) => i === 0 || k.openTime === bars[i - 1].openTime + interval)) {
-      return { bars: bars, observedAt: observedAt };
-    }
+    const parsed = parseCandleSnapshot(raw, Date.now(), tf, attempt === 2);
+    if (parsed) return parsed;
     if (attempt < 2) Utilities.sleep(1500);
   }
   throw new Error(`Latest ${tf} candle snapshot is unavailable`);
+}
+
+function candleSnapshotsBatch(symbols, timeframe) {
+  if (!symbols.length) return [];
+  const tf = timeframe || CONFIG.TIMEFRAME;
+  if (symbols.length === 1 || typeof UrlFetchApp === 'undefined' ||
+      typeof UrlFetchApp.fetchAll !== 'function') {
+    return symbols.map(sym => {
+      try { return { ok: true, data: candleSnapshot(sym, tf) }; }
+      catch (error) { return { ok: false, error: error }; }
+    });
+  }
+  const limit = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_CANDLE_COUNT : CONFIG.CANDLE_COUNT;
+  const results = new Array(symbols.length);
+  let pending = symbols.map((_, idx) => idx);
+  for (let attempt = 0; attempt < 3 && pending.length; attempt++) {
+    const paths = pending.map(idx =>
+      `/api/v3/klines?symbol=${encodeURIComponent(symbols[idx])}&interval=${tf}&limit=${limit}`
+    );
+    const batch = binanceJsonBatch(paths);
+    const observedAt = Date.now();
+    const nextPending = [];
+    for (let i = 0; i < pending.length; i++) {
+      const idx = pending[i];
+      const res = batch[i];
+      if (!res.ok) {
+        results[idx] = res;
+        continue;
+      }
+      try {
+        const parsed = parseCandleSnapshot(res.data, observedAt, tf, attempt === 2);
+        if (parsed) {
+          results[idx] = { ok: true, data: parsed };
+        } else if (attempt < 2) {
+          nextPending.push(idx);
+        } else {
+          results[idx] = { ok: false, error: new Error(`Latest ${tf} candle snapshot is unavailable`) };
+        }
+      } catch (error) {
+        results[idx] = { ok: false, error: error };
+      }
+    }
+    pending = nextPending;
+    if (pending.length) Utilities.sleep(1500);
+  }
+  return results;
 }
 
 function r4(value) {
@@ -1146,7 +1402,7 @@ function technicalPayload(bars, symbol, timeframe) {
   };
 }
 
-function askDecisionModel(props, indicators) {
+function buildDecisionRequest(props, indicators) {
   const symbol = indicators.instrument;
   const asset = symbol.slice(0, -4); // All selected pairs are quoted in USDT.
   const tf = indicators.timeframe || CONFIG.TIMEFRAME;
@@ -1176,22 +1432,28 @@ function askDecisionModel(props, indicators) {
     },
     indicators: indicators,
   };
-  const result = requestJson('https://openrouter.ai/api/v1/decisions', {
-    method: 'post',
-    headers: { Authorization: `Bearer ${props.openRouterKey}` },
-    contentType: 'application/json',
-    payload: JSON.stringify({
-      model: CONFIG.MODEL,
-      state: state,
-      questions: {
-        trade: {
-          type: 'choice',
-          instructions: `Based only on the supplied technical indicators for ${symbol} spot, should I buy or sell ${asset} now?`,
-          criteria: { BUY: `Buy ${asset} now.`, SELL: `Sell ${asset} now.` },
+  return {
+    url: 'https://openrouter.ai/api/v1/decisions',
+    options: {
+      method: 'post',
+      headers: { Authorization: `Bearer ${props.openRouterKey}` },
+      contentType: 'application/json',
+      payload: JSON.stringify({
+        model: CONFIG.MODEL,
+        state: state,
+        questions: {
+          trade: {
+            type: 'choice',
+            instructions: `Based only on the supplied technical indicators for ${symbol} spot, should I buy or sell ${asset} now?`,
+            criteria: { BUY: `Buy ${asset} now.`, SELL: `Sell ${asset} now.` },
+          },
         },
-      },
-    }),
-  });
+      }),
+    },
+  };
+}
+
+function parseDecisionResult(result) {
   // Store the reported charge, including zero. Missing usage stays unknown.
   const reportedCost = result && result.usage && result.usage.cost;
   const cost = typeof reportedCost === 'number' && Number.isFinite(reportedCost) &&
@@ -1218,6 +1480,28 @@ function askDecisionModel(props, indicators) {
     model: model,
     cost: cost,
   };
+}
+
+function askDecisionModel(props, indicators) {
+  const req = buildDecisionRequest(props, indicators);
+  return parseDecisionResult(requestJson(req.url, req.options));
+}
+
+function askDecisionModelsBatch(props, indicatorList) {
+  if (!indicatorList.length) return [];
+  if (indicatorList.length === 1 || typeof UrlFetchApp === 'undefined' ||
+      typeof UrlFetchApp.fetchAll !== 'function') {
+    return indicatorList.map(ind => {
+      try { return { ok: true, data: askDecisionModel(props, ind) }; }
+      catch (error) { return { ok: false, error: error }; }
+    });
+  }
+  const batch = requestJsonBatch(indicatorList.map(ind => buildDecisionRequest(props, ind)));
+  return batch.map(res => {
+    if (!res.ok) return res;
+    try { return { ok: true, data: parseDecisionResult(res.data) }; }
+    catch (error) { return { ok: false, error: error }; }
+  });
 }
 
 function freshMarket(instrument, cachedSymbol) {

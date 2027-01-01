@@ -292,6 +292,9 @@ th, td, td.time-cell { font-size: 11px; }
 .ranking ol { display: flex; flex-wrap: wrap; list-style: none; padding: 0; margin: 0; gap: 6px 14px; }
 .ranking li { padding: 7px 10px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: #c4cad4; font: 11px var(--mono); border: 1px solid transparent; }
 .ranking li > span:first-child { color: #9397a0; }
+.ranking-vol { color: #8c929d; font-size: 10px; }
+.ranking-buy { color: #b7bec9; font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #1e2025; border: 1px solid #2e323a; }
+.ranking .active-pair .ranking-buy { color: #f6cfb3; background: #382a21; border-color: #5d422e; }
 .ranking .active-pair { border-color: #543c2a; background: #2b231e; color: #f6cfb3; border-radius: 5px; }
 .active-pair small { margin: 0; font: 10px 'DM Sans', sans-serif; color: var(--orange); }
 .run-dialog .ranking, .rotation-detail { margin: 16px 0; padding: 15px; border: 1px solid #31343a; border-radius: 7px; }
@@ -323,7 +326,6 @@ th, td, td.time-cell { font-size: 11px; }
   .ranking li { font-size: 10px; }
   .ranking strong { font-size: 11px; }
   .ranking small { font-size: 9px; }
-  .ranking li > span:nth-child(3) { order: 1; }
   .market-block { margin-bottom: 18px; }
   .stat-detail { font-size: 10px; }
   .indicator-card > strong { font-size: 16px; }

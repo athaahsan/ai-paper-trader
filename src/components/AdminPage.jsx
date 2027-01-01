@@ -5,9 +5,9 @@ import { isSettingsDirty, sessionToSettingsForm, validateNewSession, validateSes
 import { baseAsset, dateTime, money, number } from '../lib/portfolio'
 
 const SESSION_FIELDS = 'id,name,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,buy_fee_rate,sell_fee_rate,take_profit_percent,trailing_stop_percent,stop_loss_percent'
-const CONFIDENCE_PRESETS = ['67', '70', '71', '72', '73', '74', '75']
-const SNIPER_V3_PRESET = {
-  probabilityThresholdPct: '72',
+const CONFIDENCE_PRESETS = ['70', '72', '73', '74', '75', '76', '78']
+const SNIPER_V3_1_PRESET = {
+  probabilityThresholdPct: '75',
   minTradePct: '50',
   maxTradePct: '75',
   takeProfitPct: '2',
@@ -396,8 +396,8 @@ export default function AdminPage({ onBack }) {
           <div className="admin-preset-bar">
             <span>Quick load:</span>
             <button type="button" className="admin-preset"
-              onClick={() => { setForm(prev => ({ ...prev, ...SNIPER_V3_PRESET })); setSaveNotice(null); setSaveError(null); setConfirmFresh(false) }}>
-              Sniper v3 (72% · 50–75% · +2%/1% trail)
+              onClick={() => { setForm(prev => ({ ...prev, ...SNIPER_V3_1_PRESET })); setSaveNotice(null); setSaveError(null); setConfirmFresh(false) }}>
+              Sniper v3.1 (75% · 50–75% · +2%/1% trail)
             </button>
           </div>
 

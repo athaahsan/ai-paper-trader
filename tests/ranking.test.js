@@ -49,7 +49,7 @@ function rank(list, categories = excluded) {
     if (url.includes('/exchangeInfo')) return { symbols }
     const parsed = new URL(url)
     assert.equal(parsed.pathname, '/api/v3/ticker')
-    assert.equal(parsed.searchParams.get('windowSize'), '8h')
+    assert.equal(parsed.searchParams.get('windowSize'), '1d')
     const requested = JSON.parse(parsed.searchParams.get('symbols'))
     assert.ok(!requested.includes('TOKEN101USDT'))
     assert.ok(!requested.includes('USDCUSDT'))
@@ -63,10 +63,56 @@ function rank(list, categories = excluded) {
 
 test('rank only matched top 100 pairs, excluding stablecoins and tokenized commodities', () => {
   assert.deepEqual(rank(coins), [
-    { symbol: 'TOKEN100USDT', change_percent: 2, market_cap_rank: 100 },
-    { symbol: 'TOKEN1USDT', change_percent: 1, market_cap_rank: 1 },
-    { symbol: 'TOKEN2USDT', change_percent: -5, market_cap_rank: 2 },
+    { symbol: 'TOKEN100USDT', change_percent: 2, quote_volume_usdt: 1, market_cap_rank: 100 },
+    { symbol: 'TOKEN1USDT', change_percent: 1, quote_volume_usdt: 1, market_cap_rank: 1 },
+    { symbol: 'TOKEN2USDT', change_percent: -5, quote_volume_usdt: 1, market_cap_rank: 2 },
   ])
+})
+
+test('rankGainers filters to Top 20 by 24h quoteVolume before sorting by 24h gain', () => {
+  const symbols = []
+  const tickerBySym = new Map()
+  // Create 25 eligible coins (skipping index 3 = USDC and 50 = PAXG)
+  const eligibleCoins = coins.filter(c => c.symbol !== 'usdc' && c.symbol !== 'paxg').slice(0, 25)
+  eligibleCoins.forEach((c, idx) => {
+    const baseAsset = c.symbol.toUpperCase()
+    const symbol = baseAsset + 'USDT'
+    symbols.push({ baseAsset, symbol, quoteAsset: 'USDT', status: 'TRADING', isSpotTradingAllowed: true })
+    if (idx < 20) {
+      // Top 20 by volume: $10M to $29M, gains from -2% to +17%
+      tickerBySym.set(symbol, {
+        symbol,
+        quoteVolume: String((10 + idx) * 1_000_000),
+        priceChangePercent: String(-2 + idx),
+      })
+    } else {
+      // Low-volume traps (#21-#25): $1M-$5M volume, huge +90% fake pumps!
+      tickerBySym.set(symbol, {
+        symbol,
+        quoteVolume: String((idx - 19) * 1_000_000),
+        priceChangePercent: String(90 + idx),
+      })
+    }
+  })
+
+  const gas = sandbox()
+  gas.requestJson = url => {
+    if (url.startsWith('https://api.coingecko.com/')) {
+      const category = new URL(url).searchParams.get('category')
+      return category ? excluded[category] : coins
+    }
+    if (url.includes('/exchangeInfo')) return { symbols }
+    const requested = JSON.parse(new URL(url).searchParams.get('symbols'))
+    return requested.map(sym => tickerBySym.get(sym))
+  }
+
+  const ranked = Array.from(gas.rankGainers('demo'), item => ({ ...item }))
+  assert.equal(ranked.length, 20)
+  // Highest gain in the Top-20 volume pool must be idx 19 (+17%, $29M) — NOT any +90% low-volume trap!
+  assert.equal(ranked[0].change_percent, 17)
+  assert.equal(ranked[0].quote_volume_usdt, 29_000_000)
+  assert.ok(ranked.every(item => item.quote_volume_usdt >= 10_000_000))
+  assert.ok(ranked.every(item => item.change_percent <= 17))
 })
 
 test('stop on a partial, ambiguous, or missing excluded category list instead of widening the pool', () => {
@@ -661,4 +707,122 @@ test('flat runPaperTrader blocks ATOM-style trap when 15m disagrees and skips 15
   assert.equal(pruned.row.action, 'HOLD')
   assert.equal(pruned.row.indicators.mtf_checked, false)
   assert.equal(pruned.row.indicators.buy_probability_15m, null)
+})
+
+test('flat Top-3 parallel scan evaluates #1/#2/#3, prunes weak 5m, buys #2 when highest >= 75%, and sums AI cost', () => {
+  const makeBars = (count, stepMs, startMs) => Array.from({ length: count }, (_, i) => {
+    const openTime = startMs + i * stepMs
+    const p = 10 + i * 0.01
+    return { openTime, closeTime: openTime + stepMs - 1, high: p + 0.02, low: p - 0.02, close: p }
+  })
+
+  const gas = sandbox()
+  gas.now = Date.parse('2026-12-31T10:00:10Z')
+  const snapsCalled = []
+  const modelCalls = []
+  const inserts = []
+  const scores = {
+    'PUMPUSDT:5m': 0.52, // Below 62.5% floor at 75% threshold -> 15m skipped!
+    'HYPEUSDT:5m': 0.78, 'HYPEUSDT:15m': 0.76, // Blended = 77.33% >= 75% -> WINNER!
+    'TAOUSDT:5m': 0.66, 'TAOUSDT:15m': 0.50,   // Blended = 60.67% -> loses to HYPE
+  }
+
+  gas.currentSession = () => ({
+    id: 'sess-v31', timeframe: '5m', initial_cash_usdt: '1000',
+    probability_threshold: '0.75', min_trade_fraction: '0.50', max_trade_fraction: '0.75',
+    minimum_trade_usdt: '5', buy_fee_rate: '0.001', sell_fee_rate: '0.001',
+    take_profit_percent: '0.02', trailing_stop_percent: '0.01', stop_loss_percent: '0.02',
+  })
+  gas.latestRun = () => null
+  gas.rankGainers = () => [
+    { symbol: 'PUMPUSDT', change_percent: 12.4, quote_volume_usdt: 50_000_000, market_cap_rank: 45 },
+    { symbol: 'HYPEUSDT', change_percent: 8.1, quote_volume_usdt: 60_000_000, market_cap_rank: 18 },
+    { symbol: 'TAOUSDT', change_percent: 5.2, quote_volume_usdt: 30_000_000, market_cap_rank: 32 },
+  ]
+  gas.candleSnapshot = (symbol, tf) => {
+    const actual = tf || '5m'
+    snapsCalled.push(`${symbol}:${actual}`)
+    const step = actual === '15m' ? 900000 : 300000
+    const count = actual === '15m' ? 200 : 300
+    const open = Math.floor(gas.now / step) * step
+    return { bars: makeBars(count, step, open - (count - 1) * step), observedAt: gas.now }
+  }
+  gas.askDecisionModel = (_props, ind) => {
+    const key = `${ind.instrument}:${ind.timeframe}`
+    modelCalls.push(key)
+    const b = scores[key]
+    return { choice: b >= 0.5 ? 'BUY' : 'SELL', buy: b, sell: 1 - b, model: 'google/gemini-decision-2', cost: 0.001 }
+  }
+  gas.freshMarket = sym => ({
+    baseAsset: sym.slice(0, -4), bid: gas.decimal('20'), ask: gas.decimal('20.02'), mark: gas.decimal('20.01'),
+    filterPrice: gas.decimal('20.01'), step: gas.decimal('0.01'), minQty: gas.decimal('0.01'),
+    maxQty: gas.decimal('100000'), minNotional: gas.decimal('5'), maxNotional: null,
+    observedAt: new Date(gas.now).toISOString(),
+  })
+  gas.insertRun = (_props, row) => inserts.push(row)
+
+  gas.runPaperTrader()
+  assert.deepEqual(snapsCalled, [
+    'PUMPUSDT:5m', 'HYPEUSDT:5m', 'TAOUSDT:5m',
+    'HYPEUSDT:15m', 'TAOUSDT:15m',
+  ])
+  assert.deepEqual(modelCalls, [
+    'PUMPUSDT:5m', 'HYPEUSDT:5m', 'TAOUSDT:5m',
+    'HYPEUSDT:15m', 'TAOUSDT:15m',
+  ])
+  assert.equal(inserts.length, 1)
+  const row = inserts[0]
+  assert.equal(row.symbol, 'HYPEUSDT')
+  assert.equal(row.action, 'BUY')
+  assert.ok(Math.abs(row.openrouter_cost_usd - 0.005) < 1e-12)
+  assert.equal(row.indicators.top_gainers_volume_pool, 20)
+  assert.equal(row.indicators.top_gainers.length, 3)
+  assert.equal(row.indicators.top_gainers[0].symbol, 'PUMPUSDT')
+  assert.equal(row.indicators.top_gainers[0].mtf_checked, false)
+  assert.equal(row.indicators.top_gainers[0].buy_probability, 0.52)
+  assert.equal(row.indicators.top_gainers[1].symbol, 'HYPEUSDT')
+  assert.equal(row.indicators.top_gainers[1].mtf_checked, true)
+  assert.equal(row.indicators.top_gainers[1].buy_probability_5m, 0.78)
+  assert.equal(row.indicators.top_gainers[1].buy_probability_15m, 0.76)
+  assert.equal(row.indicators.top_gainers[1].quote_volume_usdt, 60_000_000)
+  assert.equal(row.indicators.top_gainers[2].symbol, 'TAOUSDT')
+  assert.equal(row.indicators.top_gainers[2].mtf_checked, true)
+})
+
+test('candleSnapshotsBatch and askDecisionModelsBatch use UrlFetchApp.fetchAll in parallel', () => {
+  const gas = sandbox()
+  gas.now = Date.parse('2026-12-31T10:05:10Z')
+  const open = Date.parse('2026-12-31T10:05:00Z')
+  const rawBars = Array.from({ length: 300 }, (_, i) => {
+    const start = open - (299 - i) * 300000
+    return [start, '10', '11', '9', '10.5', '100', start + 299999]
+  })
+  const fetchAllCalls = []
+  gas.UrlFetchApp = {
+    fetch() { throw new Error('Should use fetchAll for multi-request batches') },
+    fetchAll(reqs) {
+      fetchAllCalls.push(reqs.length)
+      return reqs.map(req => ({
+        getResponseCode: () => 200,
+        getHeaders: () => ({}),
+        getContentText: () => req.url.includes('/klines')
+          ? JSON.stringify(rawBars)
+          : JSON.stringify({
+              model: 'google/gemini-decision-2',
+              usage: { cost: 0 },
+              answers: { trade: { type: 'choice', choice: 'BUY', probabilities: { BUY: 0.71, SELL: 0.29 } } },
+            }),
+      }))
+    },
+  }
+
+  const snaps = gas.candleSnapshotsBatch(['PUMPUSDT', 'HYPEUSDT', 'TAOUSDT'], '5m')
+  assert.equal(snaps.every(s => s.ok && s.data.bars.length === 300), true)
+  const answers = gas.askDecisionModelsBatch({ openRouterKey: 'k' }, [
+    { instrument: 'PUMPUSDT', timeframe: '5m' },
+    { instrument: 'HYPEUSDT', timeframe: '5m' },
+    { instrument: 'TAOUSDT', timeframe: '5m' },
+  ])
+  assert.equal(answers.every(a => a.ok && a.data.buy === 0.71), true)
+  assert.deepEqual(fetchAllCalls, [3, 3])
 })
