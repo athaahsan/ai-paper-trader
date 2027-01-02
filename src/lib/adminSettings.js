@@ -18,15 +18,16 @@ export function percentInputToFraction(raw) {
 }
 
 export function sessionToSettingsForm(session) {
-  const buyFee = session?.buy_fee_rate ?? 0.001
-  const sellFee = session?.sell_fee_rate ?? 0.001
+  const isIdr = session?.quote_currency === 'IDR'
+  const buyFee = session?.buy_fee_rate ?? (isIdr ? 0.002222 : 0.001)
+  const sellFee = session?.sell_fee_rate ?? (isIdr ? 0.004322 : 0.001)
   return {
-    probabilityThresholdPct: fractionToPercentInput(session?.probability_threshold ?? 0.67),
-    minTradePct: fractionToPercentInput(session?.min_trade_fraction ?? 0.20),
-    maxTradePct: fractionToPercentInput(session?.max_trade_fraction ?? 0.50),
-    takeProfitPct: fractionToPercentInput(session?.take_profit_percent ?? 0.02),
-    trailingStopPct: fractionToPercentInput(session?.trailing_stop_percent ?? 0),
-    stopLossPct: fractionToPercentInput(session?.stop_loss_percent ?? 0.02),
+    probabilityThresholdPct: fractionToPercentInput(session?.probability_threshold ?? 0.75),
+    minTradePct: fractionToPercentInput(session?.min_trade_fraction ?? 0.50),
+    maxTradePct: fractionToPercentInput(session?.max_trade_fraction ?? 0.75),
+    takeProfitPct: fractionToPercentInput(session?.take_profit_percent ?? (isIdr ? 0.03 : 0.02)),
+    trailingStopPct: fractionToPercentInput(session?.trailing_stop_percent ?? (isIdr ? 0.015 : 0.01)),
+    stopLossPct: fractionToPercentInput(session?.stop_loss_percent ?? (isIdr ? 0.025 : 0.02)),
     buyFeePct: fractionToPercentInput(buyFee),
     sellFeePct: fractionToPercentInput(sellFee),
   }
@@ -106,15 +107,20 @@ export function validateNewSession(newForm, settingsForm, activeSession) {
   const settings = validateSessionSettings(settingsForm)
   const errors = { ...settings.errors }
   const name = String(newForm.name ?? '').trim()
-  const cashRaw = String(newForm.initialCashUsdt ?? '').trim()
+  const cashRaw = String(newForm.initialCashUsdt ?? '').trim().replaceAll(',', '')
   const initialCash = cashRaw ? Number(cashRaw) : null
-  const timeframe = activeSession?.timeframe === '15m' ? '15m' : '5m'
+  const currency = activeSession?.quote_currency === 'IDR' ? 'IDR' : 'USDT'
+  const minCash = currency === 'IDR' ? 20000 : 5
+  const maxCash = currency === 'IDR' ? 1e12 : 1e8
+  const timeframe = ['5m', '15m', '1h'].includes(activeSession?.timeframe) ? activeSession.timeframe : '15m'
 
   if (!name) {
     errors.name = 'Session name is required.'
   }
-  if (initialCash === null || !Number.isFinite(initialCash) || initialCash < 5 || initialCash > 1e8) {
-    errors.initialCashUsdt = 'Starting cash must be at least 5 USDT.'
+  if (initialCash === null || !Number.isFinite(initialCash) || initialCash < minCash || initialCash > maxCash) {
+    errors.initialCashUsdt = currency === 'IDR'
+      ? 'Starting cash must be at least Rp 20,000.'
+      : 'Starting cash must be at least 5 USDT.'
   }
 
   if (Object.keys(errors).length || !settings.ok) {
@@ -127,8 +133,9 @@ export function validateNewSession(newForm, settingsForm, activeSession) {
     payload: {
       name,
       timeframe,
-      initial_cash_usdt: Number(initialCash.toPrecision(10)),
-      minimum_trade_usdt: 5,
+      quote_currency: currency,
+      initial_cash_usdt: initialCash,
+      minimum_trade_usdt: minCash,
       ...settings.payload,
     },
   }

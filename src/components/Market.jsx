@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { Coins, Lock, Radar } from 'lucide-react'
+import { Coins, Lock, Radar, ShieldCheck } from 'lucide-react'
 import { Hint } from './Controls'
-import { age, amount, baseAsset, coinIconUrls, compactVolume, dateTime, inputTime, isHoldingRun, number, percent, positionInfo, rankingVolumePool, rankingWindow, relativeLead, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
+import { age, amount, baseAsset, coinIconUrls, compactVolume, dateTime, exchangeLabel, inputTime, isHoldingRun, isIdrSession, number, pairLabel, percent, positionInfo, quoteCurrency, rankingVolumePool, rankingWindow, relativeLead, swingGateInfo, switchLeadThreshold, topGainersList, unitPrice } from '../lib/portfolio'
 
 export function CoinIcon({ asset, className = 'asset-icon', size = 20, bare = false }) {
   const urls = coinIconUrls(asset)
@@ -15,27 +15,60 @@ export function CoinIcon({ asset, className = 'asset-icon', size = 20, bare = fa
 }
 
 export function Ranking({ run, session }) {
+  const currency = quoteCurrency(session, run?.symbol)
+  const gate = swingGateInfo(run)
   const leaders = topGainersList(run)
+
   if (!leaders) {
-    if (!isHoldingRun(run)) return null
-    const info = positionInfo(run, session)
-    const tp = info.takeProfitPercent === null ? '2' : amount(info.takeProfitPercent * 100, 2).replace(/\.?0+$/, '')
-    const sl = info.stopLossPercent === null ? '2' : amount(info.stopLossPercent * 100, 2).replace(/\.?0+$/, '')
-    const asset = baseAsset(run.symbol)
-    const exited = run.action === 'SELL'
-    return <section className="ranking ranking-locked" aria-label="Position lock status">
-      <div className="locked-label"><Lock size={14} /><div>
-        <strong>{exited ? `Position closed · ${info.exitTrigger === 'take_profit' ? 'Take profit' : 'Stop loss'}` : 'Position locked · Rotation paused'}</strong>
-        <small>{exited
-          ? `Sold 100% of ${asset} · next run scans the top 3 gainers`
-          : `Holding ${asset} until +${tp}% TP or −${sl}% SL (net PnL)`}</small>
-      </div></div>
-      {info.entryPrice !== null && <div className="locked-meta">
-        <span>Entry <strong>{unitPrice(info.entryPrice)}</strong></span>
-        {info.netPnlPercent !== null && <span>Net PnL <strong className={info.netPnlPercent >= 0 ? 'positive' : 'negative'}>{percent(info.netPnlPercent)}</strong></span>}
-      </div>}
-    </section>
+    if (isHoldingRun(run)) {
+      const info = positionInfo(run, session)
+      const tp = info.takeProfitPercent === null ? '3' : amount(info.takeProfitPercent * 100, 2).replace(/\.?0+$/, '')
+      const trail = info.trailingStopPercent > 0 ? amount(info.trailingStopPercent * 100, 2).replace(/\.?0+$/, '') : null
+      const sl = info.stopLossPercent === null ? '2.5' : amount(info.stopLossPercent * 100, 2).replace(/\.?0+$/, '')
+      const asset = baseAsset(run.symbol)
+      const exited = run.action === 'SELL'
+      const rawMode = info.exitBasis === 'raw_price'
+      return <section className="ranking ranking-locked" aria-label="Position lock status">
+        <div className="locked-label"><Lock size={14} /><div>
+          <strong>{exited ? `Position closed · ${info.exitTrigger === 'take_profit' ? 'Take profit' : 'Stop loss'}` : rawMode ? 'Position open · 4h ATR exit monitor' : 'Position locked · Rotation paused'}</strong>
+          <small>{exited
+            ? `Sold 100% of ${asset} · next ${session?.timeframe || '15m'} bar checks the ${rawMode ? '12h macro gate' : 'top 3 gainers'}`
+            : rawMode
+              ? `Holding ${asset} · Arm +${tp}%${trail ? ` (${trail}% trail)` : ''} / −${sl}% SL (raw price${info.atr4hPercent ? ` · 4h ATR ${info.atr4hPercent.toFixed(2)}%` : ''})`
+              : `Holding ${asset} until +${tp}% TP or −${sl}% SL (net PnL)`}</small>
+        </div></div>
+        {info.entryPrice !== null && <div className="locked-meta">
+          <span>Entry <strong>{unitPrice(info.entryPrice, currency)}</strong></span>
+          {rawMode && info.rawPnlPercent !== null && <span>Raw <strong className={info.rawPnlPercent >= 0 ? 'positive' : 'negative'}>{percent(info.rawPnlPercent)}</strong></span>}
+          {info.netPnlPercent !== null && <span>Net PnL <strong className={info.netPnlPercent >= 0 ? 'positive' : 'negative'}>{percent(info.netPnlPercent)}</strong></span>}
+        </div>}
+      </section>
+    }
+
+    if (gate) {
+      const p12 = gate.buy12h === null ? '—' : `${(gate.buy12h * 100).toFixed(1)}%`
+      const req = gate.requiredEntry === null ? null : `${(gate.requiredEntry * 100).toFixed(1)}%`
+      const minPct = `${(gate.min * 100).toFixed(0)}%`
+      const maxPct = `${(gate.max * 100).toFixed(0)}%`
+      const spread = number(run?.market?.spread_percent)
+      const fallback = run?.market?.price_source === 'binance_usdt_fx_fallback'
+      return <section className="ranking ranking-locked" aria-label="12h macro gate status">
+        <div className="locked-label"><ShieldCheck size={14} /><div>
+          <strong>{gate.blocked ? `12h macro gate closed (${p12} < ${minPct})` : `12h macro gate open (${p12} >= ${minPct})`}</strong>
+          <small>{gate.blocked
+            ? `Standing down in IDR · 1h & 15m Gemini entry calls skipped${gate.cached ? ' · cached 12h candle' : ''}`
+            : `Dynamic entry bar ${req} (slides 75%→70% over 12h ${minPct}–${maxPct})${gate.atr4hPercent ? ` · 4h ATR ${gate.atr4hPercent.toFixed(2)}%` : ''}`}</small>
+        </div></div>
+        <div className="locked-meta">
+          <span>12h Gate <strong className={gate.blocked ? 'negative' : 'positive'}>{p12}</strong></span>
+          {req && <span>Need Entry <strong>&ge;{req}</strong></span>}
+          {spread !== null && <span>{fallback ? 'Est. spread' : 'Spread'} <strong>{spread.toFixed(2)}%</strong></span>}
+        </div>
+      </section>
+    }
+    return null
   }
+
   const windowLabel = rankingWindow(run) || '24h'
   const volumePool = rankingVolumePool(run)
   const threshold = switchLeadThreshold(run)
@@ -86,10 +119,14 @@ export function Ranking({ run, session }) {
 
 export default function Market({ run, session, quote, fresh, now }) {
   if (!session) return null
+  const isIdr = isIdrSession(session, run?.symbol)
+  const currency = quoteCurrency(session, run?.symbol)
   if (!run) return <div className="market-strip">
     <div className="market-identity"><span className="asset-icon"><Radar size={20} /></span>
-      <div><strong>Waiting for the first pair</strong>
-        <small>The first run filters CoinGecko’s top 100 to the top 20 most-traded Binance Spot USDT pairs by 24h volume and scans the top 3 gainers.</small>
+      <div><strong>{isIdr ? 'Waiting for first BTC / IDR scan' : 'Waiting for the first pair'}</strong>
+        <small>{isIdr
+          ? 'Scans BTC every 15m using a closed 12h macro gate (>=70%), dynamic 1h+15m entry (75%→70%), and live Tokocrypto BTC_IDR orderbook fills.'
+          : 'The first run filters CoinGecko’s top 100 to the top 20 most-traded Binance Spot USDT pairs by 24h volume and scans the top 3 gainers.'}</small>
       </div>
     </div>
   </div>
@@ -97,18 +134,18 @@ export default function Market({ run, session, quote, fresh, now }) {
   return <div className="market-block">
     <div className="market-strip">
       <div className="market-identity"><CoinIcon key={asset} asset={asset} />
-        <div><strong>{asset} / USDT</strong><small>Binance spot</small></div>
+        <div><strong>{pairLabel(run.symbol, session)}</strong><small>{exchangeLabel(session, run.symbol)}{quote?.estimated ? ' · FX est.' : ''}</small></div>
       </div>
       <div className="market-price">
-        <strong>{unitPrice(quote?.price)}</strong>
+        <strong>{unitPrice(quote?.price, currency)}</strong>
         {quote?.change != null && <span className={quote.change >= 0 ? 'positive' : 'negative'}>{percent(quote.change)} <small>24h</small></span>}
       </div>
       {quote?.high != null && <div className="market-range">
-        <span>24h high<strong>{unitPrice(quote.high)}</strong></span>
-        <span>24h low<strong>{unitPrice(quote.low)}</strong></span>
+        <span>24h high<strong>{unitPrice(quote.high, currency)}</strong></span>
+        <span>24h low<strong>{unitPrice(quote.low, currency)}</strong></span>
       </div>}
       <div className="feed-status"><span className={`tiny-dot ${fresh ? '' : 'muted-dot'}`} />
-        <div>{fresh ? 'Live market' : quote ? 'Last known price' : 'Market unavailable'}
+        <div>{fresh ? (quote?.estimated ? 'Live (FX est.)' : 'Live market') : quote ? 'Last known price' : 'Market unavailable'}
           <small>{quote ? `Updated ${age(quote.receivedAt, now).toLowerCase()}` : 'Waiting for a quote'}</small>
         </div>
       </div>

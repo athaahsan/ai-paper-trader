@@ -17,6 +17,15 @@ export default defineConfig(({ mode }) => {
   }
   return {
     plugins: [react()],
+    server: {
+      proxy: {
+        '/api/tokocrypto': {
+          target: 'https://www.tokocrypto.com',
+          changeOrigin: true,
+          rewrite: path => path.replace(/^\/api\/tokocrypto/, '/open/v1'),
+        },
+      },
+    },
     // Disable automatic VITE_* exposure; explicitly publish only our two settings.
     envPrefix: [],
     // Only these two public values are included in the browser bundle.

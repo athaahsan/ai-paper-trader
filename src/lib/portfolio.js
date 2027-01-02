@@ -4,9 +4,45 @@ export function number(value) {
   return Number.isFinite(parsed) ? parsed : null
 }
 
-export function money(value, decimals = 2) {
+export function quoteCurrency(session, symbol) {
+  if (symbol?.endsWith('_IDR')) return 'IDR'
+  if (session?.quote_currency === 'IDR') return 'IDR'
+  return 'USDT'
+}
+
+export function isIdrSession(session, symbol) {
+  return quoteCurrency(session, symbol) === 'IDR'
+}
+
+export function exchangeLabel(session, symbol) {
+  return isIdrSession(session, symbol) ? 'Tokocrypto Spot' : 'Binance Spot'
+}
+
+export function pairLabel(symbol, session) {
+  const asset = baseAsset(symbol)
+  if (!asset) return symbol || '—'
+  return `${asset} / ${quoteCurrency(session, symbol)}`
+}
+
+export function chartSymbolFor(symbol) {
+  if (!symbol) return ''
+  if (symbol.endsWith('_IDR')) return `${baseAsset(symbol)}USDT`
+  return symbol
+}
+
+export function money(value, decimals = 2, currency = 'USDT') {
   const parsed = number(value)
-  return parsed === null ? '—' : new Intl.NumberFormat('en-US', {
+  if (parsed === null) return '—'
+  if (currency === 'IDR') {
+    const abs = Math.abs(parsed)
+    const maxDigits = decimals === 0 ? 0 : abs > 0 && abs < 100 ? Math.min(2, decimals) : 0
+    const formatted = new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: 0,
+      maximumFractionDigits: maxDigits,
+    }).format(abs)
+    return `${parsed < 0 ? '-' : ''}Rp ${formatted}`
+  }
+  return new Intl.NumberFormat('en-US', {
     style: 'currency', currency: 'USD', minimumFractionDigits: decimals, maximumFractionDigits: decimals,
   }).format(parsed)
 }
@@ -115,22 +151,59 @@ export function relativeLead(run) {
   return number(run?.indicators?.leader_relative_lead)
 }
 
+export function isSwingStrategy(run, session) {
+  return Boolean(run?.indicators?.strategy === 'tokocrypto_btc_swing' || isIdrSession(session, run?.symbol))
+}
+
+export function isGateBlockedRun(run) {
+  return Boolean(run && run.indicators?.gate_12h_blocked === true)
+}
+
+export function swingGateInfo(run) {
+  const meta = run?.indicators
+  if (!meta || (meta.strategy !== 'tokocrypto_btc_swing' && meta.buy_probability_12h == null)) return null
+  return {
+    timeframe: meta.gate_12h_timeframe || '12h',
+    buy12h: number(meta.buy_probability_12h),
+    min: number(meta.gate_12h_min) ?? 0.70,
+    max: number(meta.gate_12h_max) ?? 0.80,
+    blocked: Boolean(meta.gate_12h_blocked),
+    cached: Boolean(meta.gate_12h_cached),
+    closeAt: typeof meta.gate_12h_close_at === 'string' ? meta.gate_12h_close_at : null,
+    requiredEntry: number(meta.required_entry_threshold),
+    atr4hPercent: number(meta.atr_4h_percent),
+    atrTpArmPercent: number(meta.atr_tp_arm_percent),
+    atrTrailPercent: number(meta.atr_trail_percent),
+    atrSlPercent: number(meta.atr_sl_percent),
+    indicators12h: meta.mtf_indicators_12h && typeof meta.mtf_indicators_12h === 'object' ? meta.mtf_indicators_12h : null,
+  }
+}
+
 export function mtfInfo(run) {
   const meta = run?.indicators
   if (!meta || typeof meta.mtf_timeframe !== 'string') return null
+  const primaryTf = typeof meta.mtf_primary_timeframe === 'string' ? meta.mtf_primary_timeframe : '5m'
+  const buyPrimary = primaryTf === '1h' ? number(meta.buy_probability_1h) : number(meta.buy_probability_5m)
+  const buyConfirm = number(meta.buy_probability_15m)
   return {
+    primaryTimeframe: primaryTf,
     timeframe: meta.mtf_timeframe,
     checked: Boolean(meta.mtf_checked),
+    buyPrimary,
+    buyConfirm,
     buy5m: number(meta.buy_probability_5m),
-    buy15m: number(meta.buy_probability_15m),
+    buy1h: number(meta.buy_probability_1h),
+    buy15m: buyConfirm,
     indicators15m: meta.mtf_indicators && typeof meta.mtf_indicators === 'object' ? meta.mtf_indicators : null,
     skipReason: typeof meta.mtf_skip_reason === 'string' ? meta.mtf_skip_reason : null,
   }
 }
 
 export function isHoldingRun(run) {
-  return Boolean(run && (run.indicators?.position_mode === 'holding' ||
-    (run.action !== 'ERROR' && run.buy_probability == null && run.sell_probability == null)))
+  if (!run || isGateBlockedRun(run)) return false
+  if (run.indicators?.position_mode === 'holding') return true
+  if (run.indicators?.position_mode === 'flat') return false
+  return run.action !== 'ERROR' && run.buy_probability == null && run.sell_probability == null
 }
 
 export function exitTrigger(run) {
@@ -140,20 +213,31 @@ export function exitTrigger(run) {
 
 export function positionInfo(run, session) {
   const meta = run?.indicators || {}
-  const tp = number(meta.take_profit_percent) ?? number(session?.take_profit_percent)
-  const sl = number(meta.stop_loss_percent) ?? number(session?.stop_loss_percent)
-  const trail = number(meta.trailing_stop_percent) ?? number(session?.trailing_stop_percent) ?? 0
+  const exitBasis = meta.exit_basis === 'raw_price' ? 'raw_price' : 'net_pnl'
+  const tp = number(meta.atr_tp_arm_percent) ?? number(meta.take_profit_percent) ?? number(session?.take_profit_percent)
+  const sl = number(meta.atr_sl_percent) ?? number(meta.stop_loss_percent) ?? number(session?.stop_loss_percent)
+  const trail = number(meta.atr_trail_percent) ?? number(meta.trailing_stop_percent) ?? number(session?.trailing_stop_percent) ?? 0
   const peakUsdt = number(meta.peak_net_pnl_usdt)
   const peakPct = number(meta.peak_net_pnl_percent)
+  const rawPct = number(meta.raw_pnl_percent)
+  const peakRawPct = number(meta.peak_raw_percent)
+  const floorRawPct = number(meta.trailing_floor_raw_percent)
   const floorPct = number(meta.trailing_floor_percent)
+  const activePeak = exitBasis === 'raw_price' ? peakRawPct : peakPct
   const armed = typeof meta.trailing_armed === 'boolean'
     ? meta.trailing_armed
-    : Boolean(trail > 0 && tp !== null && peakPct !== null && peakPct >= tp * 100)
+    : Boolean(trail > 0 && tp !== null && activePeak !== null && activePeak >= tp * 100)
   return {
     mode: meta.position_mode || (isHoldingRun(run) ? 'holding' : null),
+    exitBasis,
+    atr4hPercent: number(meta.atr_4h_percent),
     entryUsdt: number(meta.entry_usdt),
     entryPrice: number(meta.entry_price),
+    entryBinancePriceUsdt: number(meta.entry_binance_price_usdt),
     entryAt: typeof meta.entry_at === 'string' ? meta.entry_at : null,
+    rawPnlPercent: rawPct,
+    peakRawPercent: peakRawPct,
+    trailingFloorRawPercent: floorRawPct ?? (exitBasis === 'raw_price' && armed && peakRawPct !== null ? peakRawPct - trail * 100 : null),
     netPnlUsdt: number(meta.net_pnl_usdt),
     netPnlPercent: number(run?.net_pnl_percent ?? meta.net_pnl_percent),
     takeProfitPercent: tp,
@@ -162,7 +246,7 @@ export function positionInfo(run, session) {
     peakNetPnlUsdt: peakUsdt,
     peakNetPnlPercent: peakPct,
     trailingArmed: armed,
-    trailingFloorPercent: floorPct ?? (armed && peakPct !== null ? peakPct - trail * 100 : null),
+    trailingFloorPercent: floorPct ?? (armed && activePeak !== null ? activePeak - trail * 100 : null),
     exitTrigger: exitTrigger(run),
   }
 }
@@ -171,7 +255,7 @@ export function livePositionPnl(run, session, quote) {
   const info = positionInfo(run, session)
   const asset = number(run?.asset_after)
   if (!asset || asset <= 0 || !info.entryUsdt || info.entryUsdt <= 0) return info
-  const price = run?.symbol && quote?.symbol === run.symbol ? number(quote.price) : null
+  const price = run?.symbol && quote?.symbol === run.symbol ? number(quote.bid ?? quote.price) : null
   if (!price || price <= 0) return info
   const sellFee = number(session?.sell_fee_rate) ?? 0.001
   const netExit = asset * price * (1 - sellFee)
@@ -180,12 +264,35 @@ export function livePositionPnl(run, session, quote) {
   const peakNetPnlUsdt = info.peakNetPnlUsdt !== null && info.peakNetPnlUsdt > netPnlUsdt
     ? info.peakNetPnlUsdt : netPnlUsdt
   const peakNetPnlPercent = (peakNetPnlUsdt / info.entryUsdt) * 100
+  const rawPnlPercent = info.entryPrice > 0 ? ((price - info.entryPrice) / info.entryPrice) * 100 : info.rawPnlPercent
+  const peakRawPercent = rawPnlPercent !== null
+    ? (info.peakRawPercent !== null && info.peakRawPercent > rawPnlPercent ? info.peakRawPercent : rawPnlPercent)
+    : info.peakRawPercent
   const trail = info.trailingStopPercent ?? 0
   const tp = info.takeProfitPercent ?? 0.02
+  if (info.exitBasis === 'raw_price') {
+    const trailingArmed = trail > 0 && (info.trailingArmed || (peakRawPercent !== null && peakRawPercent >= tp * 100))
+    const trailingFloorRawPercent = trailingArmed && peakRawPercent !== null ? peakRawPercent - trail * 100 : null
+    return {
+      ...info,
+      rawPnlPercent,
+      peakRawPercent,
+      trailingFloorRawPercent,
+      netPnlUsdt,
+      netPnlPercent,
+      peakNetPnlUsdt,
+      peakNetPnlPercent,
+      trailingArmed,
+      trailingFloorPercent: trailingFloorRawPercent,
+      live: true,
+    }
+  }
   const trailingArmed = trail > 0 && (info.trailingArmed || peakNetPnlPercent >= tp * 100)
   const trailingFloorPercent = trailingArmed ? peakNetPnlPercent - trail * 100 : null
   return {
     ...info,
+    rawPnlPercent,
+    peakRawPercent,
     netPnlUsdt,
     netPnlPercent,
     peakNetPnlUsdt,
@@ -205,7 +312,7 @@ export function feeRates(session) {
 export function feeSummary(session) {
   const { buy, sell } = feeRates(session)
   if (buy === null && sell === null) return '—'
-  const fmt = rate => `${amount((rate ?? 0) * 100, 3).replace(/\.?0+$/, '')}%`
+  const fmt = rate => `${amount((rate ?? 0) * 100, 4).replace(/\.?0+$/, '')}%`
   return `Buy ${fmt(buy)} · Sell ${fmt(sell)}`
 }
 
@@ -213,16 +320,24 @@ export function feeSummary(session) {
 export function modelInputs(run) {
   return Object.fromEntries(Object.entries(run?.indicators || {}).filter(([key]) =>
     ![
+      'strategy', 'exit_basis',
       'snapshot_at', 'candle_open_at', 'last_candle_is_closed',
+      'binance_price_usdt', 'implied_usdt_idr', 'entry_binance_price_usdt',
       'top_gainers', 'top_gainers_window', 'top_gainers_24h', 'top_gainers_volume_pool',
       'switch_lead_threshold', 'leader_relative_lead',
       'active_pair_rank', 'active_pair_change_percent', 'active_pair_market_cap_rank',
       'position_mode', 'entry_usdt', 'entry_price', 'entry_at',
       'take_profit_percent', 'trailing_stop_percent', 'stop_loss_percent',
+      'atr_4h_percent', 'atr_tp_arm_percent', 'atr_trail_percent', 'atr_sl_percent',
+      'atr_floor_tp_percent', 'atr_floor_trail_percent', 'atr_floor_sl_percent',
+      'raw_pnl_percent', 'peak_raw_percent', 'trailing_floor_raw_percent',
       'net_pnl_usdt', 'net_pnl_percent', 'peak_net_pnl_usdt', 'peak_net_pnl_percent',
       'trailing_armed', 'trailing_floor_percent', 'exit_trigger',
-      'mtf_timeframe', 'mtf_checked', 'mtf_weight_primary', 'mtf_weight_confirm',
-      'buy_probability_5m', 'buy_probability_15m', 'mtf_indicators', 'mtf_skip_reason',
+      'gate_12h_timeframe', 'gate_12h_min', 'gate_12h_max', 'gate_12h_close_at',
+      'gate_12h_cached', 'gate_12h_blocked', 'buy_probability_12h', 'required_entry_threshold',
+      'mtf_primary_timeframe', 'mtf_timeframe', 'mtf_checked', 'mtf_weight_primary', 'mtf_weight_confirm',
+      'buy_probability_5m', 'buy_probability_1h', 'buy_probability_15m',
+      'mtf_indicators', 'mtf_indicators_12h', 'mtf_skip_reason',
     ].includes(key)))
 }
 
@@ -248,7 +363,10 @@ export const reasonLabels = {
 }
 
 export function baseAsset(symbol) {
-  return symbol?.endsWith('USDT') ? symbol.slice(0, -4) : ''
+  if (typeof symbol !== 'string') return ''
+  if (symbol.endsWith('_IDR')) return symbol.slice(0, -4)
+  if (symbol.endsWith('USDT')) return symbol.slice(0, -4)
+  return ''
 }
 
 export function coinIconUrls(asset) {
@@ -277,8 +395,11 @@ export function decimalText(value, minimum = 0) {
   }).format(parsed)
 }
 
-export function unitPrice(value) {
-  return number(value) === null ? '—' : '$' + decimalText(value, 2)
+export function unitPrice(value, currency = 'USDT') {
+  const parsed = number(value)
+  if (parsed === null) return '—'
+  if (currency === 'IDR') return money(parsed, 0, 'IDR')
+  return '$' + decimalText(parsed, 2)
 }
 
 export function hasExit(run) {

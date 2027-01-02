@@ -5,17 +5,18 @@ create table public.ai_paper_trader_sessions (
   id uuid not null default gen_random_uuid (),
   name text not null default 'Gemini paper trading'::text,
   started_at timestamp with time zone not null default now(),
-  timeframe text not null default '5m'::text,
-  initial_cash_usdt numeric not null default 1000,
-  probability_threshold numeric not null default 0.67,
-  min_trade_fraction numeric not null default 0.25,
-  max_trade_fraction numeric not null default 0.50,
-  minimum_trade_usdt numeric not null default 5,
-  buy_fee_rate numeric not null default 0.001,
-  sell_fee_rate numeric not null default 0.001,
-  take_profit_percent numeric not null default 0.02,
-  trailing_stop_percent numeric not null default 0.01,
-  stop_loss_percent numeric not null default 0.02,
+  timeframe text not null default '15m'::text,
+  quote_currency text not null default 'USDT'::text,
+  initial_cash_usdt numeric not null default 10000000,
+  probability_threshold numeric not null default 0.75,
+  min_trade_fraction numeric not null default 0.50,
+  max_trade_fraction numeric not null default 0.75,
+  minimum_trade_usdt numeric not null default 20000,
+  buy_fee_rate numeric not null default 0.002222,
+  sell_fee_rate numeric not null default 0.004322,
+  take_profit_percent numeric not null default 0.03,
+  trailing_stop_percent numeric not null default 0.015,
+  stop_loss_percent numeric not null default 0.025,
   constraint ai_paper_trader_sessions_pkey primary key (id),
   constraint ai_paper_trader_sessions_initial_cash_usdt_check check (
     (
@@ -38,7 +39,15 @@ create table public.ai_paper_trader_sessions (
   constraint ai_paper_trader_sessions_trade_fraction_range_check check (
     (min_trade_fraction <= max_trade_fraction)
   ),
-  constraint ai_paper_trader_sessions_minimum_trade_usdt_check check ((minimum_trade_usdt = (5)::numeric)),
+  constraint ai_paper_trader_sessions_minimum_trade_usdt_check check (
+    (
+      (minimum_trade_usdt > (0)::numeric)
+      and (minimum_trade_usdt < 'Infinity'::numeric)
+    )
+  ),
+  constraint ai_paper_trader_sessions_quote_currency_check check (
+    (quote_currency = any (array['USDT'::text, 'IDR'::text]))
+  ),
   constraint ai_paper_trader_sessions_name_check check (
     (
       length(
@@ -87,7 +96,7 @@ create table public.ai_paper_trader_sessions (
     )
   ),
   constraint ai_paper_trader_sessions_timeframe_check check (
-    (timeframe = any (array['5m'::text, '15m'::text]))
+    (timeframe = any (array['5m'::text, '15m'::text, '1h'::text]))
   )
 ) TABLESPACE pg_default;
 
@@ -213,7 +222,7 @@ create table public.ai_paper_trader_runs (
         and (skip_reason is null)
         and (
           (buy_probability is null)
-          or (GREATEST(buy_probability, sell_probability) < (1)::numeric)
+          or (GREATEST(buy_probability, sell_probability) <= (1)::numeric)
         )
       )
       or (
@@ -296,7 +305,12 @@ create table public.ai_paper_trader_runs (
             or (
               (action = 'SELL'::text)
               and (notional_usdt > (0)::numeric)
-              and (fee_asset = 'USDT'::text)
+              and (
+                fee_asset = case
+                  when (symbol ~~ '%_IDR'::text) then 'IDR'::text
+                  else 'USDT'::text
+                end
+              )
               and (
                 fee_amount = trunc((notional_usdt * fee_rate), 24)
               )
@@ -372,7 +386,8 @@ create table public.ai_paper_trader_runs (
         (
           (jsonb_typeof(rotation) = 'object'::text)
           and (
-            (rotation ->> 'from_symbol'::text) ~~ '_%USDT'::text
+            ((rotation ->> 'from_symbol'::text) ~~ '_%USDT'::text)
+            or ((rotation ->> 'from_symbol'::text) ~~ '_%_IDR'::text)
           )
           and ((rotation ->> 'from_symbol'::text) <> symbol)
           and (asset_before = (0)::numeric)
@@ -461,7 +476,12 @@ create table public.ai_paper_trader_runs (
       and (sell_probability <= (1)::numeric)
     )
   ),
-  constraint ai_paper_trader_runs_symbol_check check ((symbol ~~ '_%USDT'::text)),
+  constraint ai_paper_trader_runs_symbol_check check (
+    (
+      (symbol ~~ '_%USDT'::text)
+      or (symbol ~~ '_%_IDR'::text)
+    )
+  ),
   constraint ai_paper_trader_runs_action_check check (
     (
       action = any (

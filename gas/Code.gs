@@ -3,52 +3,86 @@
 // and new Triggers default to it automatically.
 //
 // Required Script Properties (set manually):
-//   SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY, COINGECKO_DEMO_API_KEY
+//   SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY
+//   (COINGECKO_DEMO_API_KEY is no longer required for BTC-only swing trading.)
 //
 // Managed Script Properties (written automatically by GAS):
-//   COINGECKO_TOP100_V3 - hourly cached CoinGecko top-100 list excluding CONFIG.EXCLUDED_CATEGORIES.
-//   COINGECKO_RETRY_AT  - HTTP 429 cooldown timestamp for CoinGecko.
-//   FLAT_SKIP_UNTIL     - epoch ms of current 5m candle end while flat; lets 1m triggers exit
-//                         locally in ~0.8s with 0 API calls on the 4 in-between minutes.
-//   HOLDING_STATE       - JSON snapshot of the open position (including peakNetPnlUsdt for
-//                         trailing TP) until the current 5m candle end; lets 1m triggers check
-//                         Binance bookTicker with 0 Supabase calls on quiet mid-5m minutes. Any
-//                         TP/SL trigger ALWAYS re-verifies against live Supabase before writing
-//                         a SELL. Both caches auto-expire every 5m (peak survives 5m rollover).
+//   FLAT_SKIP_UNTIL         - epoch ms of current 15m candle end while flat; lets 1m triggers exit
+//                             locally in <0.5s with 0 API calls on the 14 in-between minutes.
+//   HOLDING_STATE           - JSON snapshot of the open BTC_IDR position (including locked 4h ATR
+//                             exit targets and peakRawPct) until the current 15m candle end; lets
+//                             1m triggers check Tokocrypto BTC_IDR bid depth with 0 Supabase & 0
+//                             Gemini calls on quiet mid-15m minutes. Any TP/SL trigger ALWAYS
+//                             re-verifies against live Supabase before writing a SELL.
+//   GATE_12H_CACHE          - Cached Gemini decision for the latest closed 12h BTCUSDT candle so
+//                             the 12h macro gate only calls Gemini twice per day (00:00 & 12:00 UTC).
+//   TOKOCRYPTO_BTC_IDR_INFO - 6-hour cached Tokocrypto BTC_IDR lot/notional rules.
+//   USD_IDR_FX_CACHE        - 1-hour cached USD/IDR rate (used ONLY if Tokocrypto depth is unreachable).
 //
 // Trigger & execution architecture (set manually in Apps Script -> Triggers: Every 1 minute):
-//   - Flat (asset == 0): keeps the Top 20 by 24h USDT volume inside CoinGecko Top 100, sorts
-//     them by 24h % gain, and evaluates #1/#2/#3 in parallel via UrlFetchApp.fetchAll() once per
-//     5m candle (in-between 4 mins return via FLAT_SKIP_UNTIL). Uses a 2/3 (5m) + 1/3 (15m)
-//     weighted ensemble with upper-bound pruning, picks the highest blended BUY score, and buys
-//     if >= session.probability_threshold.
-//   - Holding (asset > 0): pair is locked (no rotation, no Gemini). Checks net PnL against
-//     +TP (or trailing TP once armed when trailing_stop_percent > 0) and -SL every 1m. Quiet
-//     mid-5m checks do not write DB rows (peak highs update HOLDING_STATE locally); 5m boundaries
-//     always log a HOLD/SELL snapshot. Mid-5m exits write immediately with candle_close_at = prev + 1ms
-//     so they stay unique, sort strictly newest, and wait for the next 5m bar to hunt again.
+//   - Flat (asset == 0): runs once per 15m candle (in-between 14 mins skip via FLAT_SKIP_UNTIL).
+//     1) Checks the closed 12h macro gate (cached 12h). If 12h BUY < 70%, stands down immediately
+//        with 0 entry Gemini calls.
+//     2) If 12h BUY >= 70%, computes dynamic required entry threshold sliding linearly from
+//        session.probability_threshold (75%) down to -5% (70%) as 12h rises from 70% to 80%.
+//     3) Scores 1h (weight 2/3) on Binance BTCUSDT; applies upper-bound pruning; scores 15m
+//        (weight 1/3) only if blended score can mathematically reach requiredEntry.
+//     4) On qualifying BUY, computes closed 4h ATR(14)%, locks RAW exit targets
+//        TP arm = max(floor, 2.0 * ATR), Trail = max(floor, 1.0 * ATR), SL = max(floor, 1.5 * ATR),
+//        and fills by walking Tokocrypto's live BTC_IDR ask orderbook (spread + slippage baked in).
+//   - Holding (asset > 0): skips Gemini completely. Every 1m checks live Tokocrypto BTC_IDR bid
+//     VWAP (for the exact held BTC size) against locked RAW TP arm, trailing pullback from peak
+//     RAW %, and SL. Quiet mid-15m checks do not write DB rows; 15m boundaries log HOLD snapshots;
+//     exits write SELL immediately and wait for the next 15m bar before hunting again.
 const CONFIG = {
-  TIMEFRAME: '5m',
+  PAIR_SYMBOL: 'BTC_IDR',
+  CANDLE_SYMBOL: 'BTCUSDT',
+  BASE_ASSET: 'BTC',
+  QUOTE_ASSET: 'IDR',
+  TIMEFRAME: '15m',
+  PRIMARY_TIMEFRAME: '1h',
   CONFIRM_TIMEFRAME: '15m',
+  GATE_TIMEFRAME: '12h',
+  ATR_TIMEFRAME: '4h',
   PRIMARY_WEIGHT: 2 / 3,
   CONFIRM_WEIGHT: 1 / 3,
-  RANK_WINDOW: '1d',
-  VOLUME_POOL_SIZE: 20, // Keep Top 20 most-traded coins (24h USDT quoteVolume) before sorting by gain.
-  SCAN_TOP_N: 3, // Evaluate #1, #2, #3 gainers in parallel when flat and pick the best BUY setup.
-  EXCLUDED_CATEGORIES: ['stablecoins', 'tokenized-commodities'],
-  CAP_CACHE_MS: 60 * 60 * 1000,
-  MODEL: '~google/gemini-decision-latest', // Change the model here, not in Supabase.
+  GATE_MIN: 0.70,
+  GATE_MAX: 0.80,
+  ENTRY_RELAX_SPAN: 0.05,
+  ATR_PERIOD: 14,
+  ATR_TP_MULT: 2.0,
+  ATR_TRAIL_MULT: 1.0,
+  ATR_SL_MULT: 1.5,
+  MODEL: '~google/gemini-decision-latest',
   BINANCE_URL: 'https://data-api.binance.vision',
-  CANDLE_COUNT: 1000, // Binance's single-request maximum; helps long EMAs converge.
-  CONFIRM_CANDLE_COUNT: 500, // 500 x 15m (~5.2 days) converges 15m EMAs quickly.
-  CONFIRM_MIN_BARS: 150, // Minimum 15m bars (~37.5h) required for EMA100 + Wilder ADX/RSI.
+  TOKOCRYPTO_URL: 'https://www.tokocrypto.com',
+  FX_URL: 'https://open.er-api.com/v6/latest/USD',
+  DEPTH_LIMIT: 20,
+  FX_CACHE_MS: 60 * 60 * 1000,
+  SYMBOL_CACHE_MS: 6 * 60 * 60 * 1000,
+  FALLBACK_HALF_SPREAD: 0.0004, // 0.04% per side (0.08% full spread) if Tokocrypto depth unavailable
+  CANDLE_COUNT: 500,
+  GATE_CANDLE_COUNT: 351,
+  ATR_CANDLE_COUNT: 120,
+  MIN_INDICATOR_BARS: 300,
 };
 
-// Constructor syntax also works with the Apps Script editor's parser.
+// Default Tokocrypto BTC_IDR order rules (refreshed live every 6h from /open/v1/common/symbols).
+const DEFAULT_BTC_IDR_RULES = {
+  step: '0.00001',
+  minQty: '0.00001',
+  maxQty: '0.56053679',
+  minNotional: '20000',
+  maxNotional: '9000000000',
+};
+
 const SCALE = BigInt('1' + '0'.repeat(24));
 const ZERO = BigInt('0');
 const FLAT_SKIP_KEY = 'FLAT_SKIP_UNTIL';
 const HOLDING_STATE_KEY = 'HOLDING_STATE';
+const GATE_12H_CACHE_KEY = 'GATE_12H_CACHE';
+const TOKOCRYPTO_RULES_KEY = 'TOKOCRYPTO_BTC_IDR_INFO';
+const USD_IDR_FX_KEY = 'USD_IDR_FX_CACHE';
 
 function runPaperTrader() {
   const lock = LockService.getScriptLock();
@@ -59,114 +93,133 @@ function runPaperTrader() {
   let indicators = {};
   let balances = null;
   let answer = null;
-  let symbol = null;
-  let rotation = null;
+  const symbol = CONFIG.PAIR_SYMBOL;
   let holding = false;
   let fallbackModelId = CONFIG.MODEL;
   try {
-    // Fast-path 1: flat between 5m boundaries (0 API calls).
+    // Fast-path 1: flat between 15m boundaries (0 API calls).
     if (shouldSkipFlat(properties)) {
       console.log('Flat skip until ' + new Date(Number(properties.getProperty(FLAT_SKIP_KEY))).toISOString());
       return;
     }
 
-    // Fast-path 2: holding between 5m boundaries (0 Supabase calls, 1 Binance bookTicker call).
+    // Fast-path 2: holding between 15m boundaries (0 Supabase calls, 0 Gemini calls, 1 depth call).
     // If TP/SL fires here, fall through to live Supabase verification before writing any SELL.
-    let prefetchedBook = null;
+    let prefetchedOrderbook = null;
     const cachedHold = readHoldingState(properties);
     if (cachedHold) {
-      const book = freshBookQuote(cachedHold.symbol);
-      const cachedPeak = cachedHold.peakNetPnlUsdt !== null && cachedHold.peakNetPnlUsdt !== undefined
+      const book = fetchTokocryptoOrderbook(properties);
+      const heldQty = decimal(cachedHold.asset);
+      const exitExec = walkBidsForQuantity(book.bids, heldQty, book.bid);
+      const cachedPeakRaw = cachedHold.peakRawPct !== null && cachedHold.peakRawPct !== undefined
+        ? Number(cachedHold.peakRawPct) : null;
+      const cachedPeakNet = cachedHold.peakNetPnlUsdt !== null && cachedHold.peakNetPnlUsdt !== undefined
         ? signedDecimal(cachedHold.peakNetPnlUsdt) : null;
       const check = positionCheck(
         {
           sell_fee_rate: cachedHold.sellFeeRate,
-          take_profit_percent: cachedHold.tp,
-          trailing_stop_percent: cachedHold.trail,
-          stop_loss_percent: cachedHold.sl,
+          tpArmRate: Number(cachedHold.tpArmRate),
+          trailRate: Number(cachedHold.trailRate),
+          slRate: Number(cachedHold.slRate),
         },
-        { asset: decimal(cachedHold.asset) },
+        { asset: heldQty },
         { notional_usdt: cachedHold.entryUsdt, fill_price: cachedHold.entryPrice },
-        book.bid,
-        cachedPeak
+        exitExec.vwap,
+        cachedPeakRaw,
+        cachedPeakNet
       );
       if (!check.trigger) {
-        if (cachedPeak === null || check.peakNetPnlUsdt > cachedPeak) {
-          updateHoldingPeak(properties, cachedHold, formatSignedDecimal(check.peakNetPnlUsdt));
+        const nextPeakRaw = check.peakRawPercent;
+        const nextPeakNet = formatSignedDecimal(check.peakNetPnlUsdt);
+        if (cachedPeakRaw === null || nextPeakRaw > cachedPeakRaw ||
+            cachedPeakNet === null || check.peakNetPnlUsdt > cachedPeakNet) {
+          updateHoldingPeak(properties, cachedHold, nextPeakRaw, nextPeakNet);
         }
         const trailNote = check.trailingArmed
-          ? `, trailing armed peak ${check.peakNetPnlPercent}% / floor ${check.trailingFloorPercent}%` : '';
-        console.log(`${book.observedAt} ${cachedHold.symbol} HOLD (${check.netPnlPercent}% net${trailNote}, 1m cached check)`);
+          ? `, trail armed peak ${check.peakRawPercent}% / floor ${check.trailingFloorRawPercent}% raw`
+          : '';
+        console.log(`${book.observedAt} ${symbol} HOLD (raw ${check.rawPnlPercent}%, net ${check.netPnlPercent}%${trailNote}, 1m cached check)`);
         return;
       }
-      prefetchedBook = book;
+      prefetchedOrderbook = book;
     }
 
     const props = readSecrets();
     session = currentSession(props);
     if (!session) throw new Error('No paper-trading session exists');
     if (session.timeframe !== CONFIG.TIMEFRAME) {
-      throw new Error('GAS timeframe differs from the current Supabase session');
+      throw new Error(`GAS timeframe (${CONFIG.TIMEFRAME}) differs from current Supabase session (${session.timeframe})`);
     }
     const latest = latestRun(props, session.id);
     if (latest && latest.model_id) fallbackModelId = latest.model_id;
     balances = latest
       ? { cash: decimal(latest.cash_after), asset: decimal(latest.asset_after) }
       : { cash: decimal(session.initial_cash_usdt), asset: ZERO };
-    if (latest && (!latest.symbol || !latest.symbol.endsWith('USDT'))) {
-      throw new Error('Invalid active pair in latest run');
-    }
     const latestCloseMs = latest ? Date.parse(latest.candle_close_at) : NaN;
     const inCurrentCandle = Number.isFinite(latestCloseMs) && latestCloseMs > Date.now();
 
-    // Holding branch: lock the active pair, skip ranking and Gemini, check deterministic TP/SL every 1m.
+    // =========================================================================
+    // HOLDING BRANCH: BTC position open -> skip Gemini, check 4h-ATR RAW exits every 1m
+    // =========================================================================
     if (balances.asset > ZERO) {
       clearFlatSkipUntil(properties);
       holding = true;
-      symbol = latest.symbol;
       const entry = latestBuyRun(props, session.id, symbol);
       if (!entry) throw new Error('No opening BUY run found for held position ' + symbol);
       const entryAt = entry.quote_observed_at || entry.candle_close_at;
-      const prevPeak = resolvePeakNetPnl(properties, session.id, symbol, entryAt, latest);
+      const lockedTargets = resolveLockedExitTargets(session, entry);
+      const prevPeakRaw = resolvePeakRawPct(properties, session.id, symbol, entryAt, latest);
+      const prevPeakNet = resolvePeakNetPnl(properties, session.id, symbol, entryAt, latest);
 
       if (inCurrentCandle) {
-        // Mid-5m check: reuse prefetched book quote if it matches the live held pair.
-        const book = prefetchedBook && prefetchedBook.symbol === symbol
-          ? prefetchedBook : freshBookQuote(symbol);
-        const check = positionCheck(session, balances, entry, book.bid, prevPeak);
+        const book = prefetchedOrderbook || fetchTokocryptoOrderbook(properties);
+        const exitExec = walkBidsForQuantity(book.bids, balances.asset, book.bid);
+        const check = positionCheck(
+          Object.assign({ sell_fee_rate: session.sell_fee_rate }, lockedTargets),
+          balances, entry, exitExec.vwap, prevPeakRaw, prevPeakNet
+        );
         if (!check.trigger) {
-          saveHoldingState(properties, session, symbol, entryAt, formatDecimal(balances.asset),
-            entry.notional_usdt, entry.fill_price, formatSignedDecimal(check.peakNetPnlUsdt), latestCloseMs);
-          console.log(`${book.observedAt} ${symbol} HOLD (${check.netPnlPercent}% net, 1m check)`);
+          saveHoldingState(
+            properties, session, symbol, entryAt, formatDecimal(balances.asset),
+            entry.notional_usdt, entry.fill_price, lockedTargets,
+            check.peakRawPercent, formatSignedDecimal(check.peakNetPnlUsdt), latestCloseMs
+          );
+          console.log(`${book.observedAt} ${symbol} HOLD (raw ${check.rawPnlPercent}%, net ${check.netPnlPercent}%, 1m check)`);
           return;
         }
-        const mark = freshMarkPrice(symbol);
-        const quote = Object.assign({}, book, { mark: mark });
+        const btcUsdt = tryFreshBinancePrice();
         const interval = candleIntervalMs(CONFIG.TIMEFRAME);
         const exitCloseMs = latestCloseMs + 1;
         const exitCloseAt = new Date(exitCloseMs).toISOString();
         const exitIndicators = {
-          snapshot_at: quote.observedAt,
+          strategy: 'tokocrypto_btc_swing',
+          exit_basis: 'raw_price',
+          snapshot_at: book.observedAt,
           candle_open_at: new Date(latestCloseMs - interval).toISOString(),
           last_candle_is_closed: false,
+          binance_price_usdt: btcUsdt,
+          implied_usdt_idr: btcUsdt ? r4(Number(book.mark) / Number(SCALE) / btcUsdt) : null,
         };
         const active = currentSession(props);
         if (!active || active.id !== session.id) return;
         const result = evaluatePosition(
-          session, symbol, exitCloseAt, exitIndicators, balances, entry, quote, fallbackModelId, prevPeak
+          session, symbol, exitCloseAt, exitIndicators, balances, entry, lockedTargets,
+          book, exitExec, fallbackModelId, prevPeakRaw, prevPeakNet
         );
         insertRun(props, result);
         setFlatSkipUntil(properties, exitCloseMs);
-        console.log(`${quote.observedAt} ${symbol} ${result.action} (${result.indicators.exit_trigger}, 1m exit)`);
+        console.log(`${book.observedAt} ${symbol} ${result.action} (${result.indicators.exit_trigger}, raw ${result.indicators.raw_pnl_percent}%, net ${result.indicators.net_pnl_percent}%, 1m exit)`);
         return;
       }
 
-      // 5m boundary while holding: always record a HOLD or SELL snapshot.
+      // 15m boundary while holding: always record a HOLD or SELL snapshot.
       let bar;
       try {
-        bar = latestCandleTime(symbol);
+        bar = latestCandleTime(CONFIG.CANDLE_SYMBOL, CONFIG.TIMEFRAME);
         candleCloseAt = new Date(bar.closeTime + 1).toISOString();
         indicators = {
+          strategy: 'tokocrypto_btc_swing',
+          exit_basis: 'raw_price',
           snapshot_at: new Date(bar.observedAt).toISOString(),
           candle_open_at: new Date(bar.openTime).toISOString(),
           last_candle_is_closed: bar.closeTime + 1 <= bar.observedAt,
@@ -176,290 +229,253 @@ function runPaperTrader() {
       }
       if (latest && latestCloseMs >= Date.parse(candleCloseAt)) return;
 
-      let quote;
+      let book;
       try {
-        quote = freshQuote(symbol);
+        book = fetchTokocryptoOrderbook(properties);
       } catch (error) {
         throw stageError('market_data_failed', error);
       }
+      const exitExec = walkBidsForQuantity(book.bids, balances.asset, book.bid);
+      const btcUsdt = tryFreshBinancePrice();
+      indicators.binance_price_usdt = btcUsdt;
+      indicators.implied_usdt_idr = btcUsdt ? r4(Number(book.mark) / Number(SCALE) / btcUsdt) : null;
+
       const active = currentSession(props);
       if (!active || active.id !== session.id) return;
 
       const result = evaluatePosition(
-        session, symbol, candleCloseAt, indicators, balances, entry, quote, fallbackModelId, prevPeak
+        session, symbol, candleCloseAt, indicators, balances, entry, lockedTargets,
+        book, exitExec, fallbackModelId, prevPeakRaw, prevPeakNet
       );
       insertRun(props, result);
       if (result.asset_after === '0') {
         setFlatSkipUntil(properties, Date.parse(candleCloseAt));
       } else {
-        saveHoldingState(properties, session, symbol, entryAt, result.asset_after,
-          entry.notional_usdt, entry.fill_price, result.indicators.peak_net_pnl_usdt, Date.parse(candleCloseAt));
+        saveHoldingState(
+          properties, session, symbol, entryAt, result.asset_after,
+          entry.notional_usdt, entry.fill_price, lockedTargets,
+          result.indicators.peak_raw_percent, result.indicators.peak_net_pnl_usdt, Date.parse(candleCloseAt)
+        );
       }
-      console.log(`${candleCloseAt} ${symbol} ${result.action}` +
-        (result.indicators.exit_trigger ? ` (${result.indicators.exit_trigger})` : ' (holding)'));
+      console.log(`${candleCloseAt} ${symbol} ${result.action} (raw ${result.indicators.raw_pnl_percent}%, net ${result.indicators.net_pnl_percent}%)` +
+        (result.indicators.exit_trigger ? ` [${result.indicators.exit_trigger}]` : ' [holding]'));
       return;
     }
 
     clearHoldingState(properties);
 
-    // Flat branch: skip CoinGecko and Binance calls while the previously recorded 5m candle is still forming.
+    // =========================================================================
+    // FLAT BRANCH: skip until next 15m candle close
+    // =========================================================================
     if (inCurrentCandle) {
       setFlatSkipUntil(properties, latestCloseMs);
-      console.log('Already recorded this candle. Next interval starts ' + latest.candle_close_at);
+      console.log('Already recorded this 15m candle. Next scan starts ' + latest.candle_close_at);
       return;
     }
 
-    // Flat branch: rank Top-20 volume leaders by 24h gain and scan #1/#2/#3 in parallel.
-    const symbolInfo = new Map();
-    const ranked = rankGainers(props.coinGeckoKey, symbolInfo);
-    const leaders = ranked.slice(0, CONFIG.SCAN_TOP_N);
-    symbol = leaders[0].symbol;
-    if (latest && symbol !== latest.symbol) {
-      rotation = {
-        from_symbol: latest.symbol,
-        cash_before: formatDecimal(balances.cash),
-        quantity: '0',
-        cash_after: formatDecimal(balances.cash),
-      };
+    // Fetch 15m BTCUSDT snapshot to anchor the candle timestamp.
+    let snap15m;
+    try {
+      snap15m = candleSnapshot(CONFIG.CANDLE_SYMBOL, CONFIG.TIMEFRAME, false);
+    } catch (error) {
+      throw new Error('Could not load the latest Binance 15m candle: ' + error.message);
     }
-
-    const candidates = leaders.map((leader, index) => ({
-      rank: index + 1,
-      leader: leader,
-      symbol: leader.symbol,
-      snapshot5m: null,
-      modelIndicators5m: null,
-      primaryAnswer: null,
-      confirmIndicators: null,
-      confirmAnswer: null,
-      finalAnswer: null,
-      mtfChecked: false,
-      mtfSkipReason: null,
-      error: null,
-    }));
-
-    const snaps5m = candleSnapshotsBatch(candidates.map(c => c.symbol), CONFIG.TIMEFRAME);
-    let primarySnap = null;
-    let firstSnapError = null;
-    for (let i = 0; i < candidates.length; i++) {
-      if (snaps5m[i].ok) {
-        candidates[i].snapshot5m = snaps5m[i].data;
-        if (!primarySnap) primarySnap = snaps5m[i].data;
-      } else {
-        candidates[i].error = snaps5m[i].error;
-        if (!firstSnapError) firstSnapError = snaps5m[i].error;
-      }
-    }
-    if (!primarySnap) {
-      // A failed candle fetch across all podium coins has no trustworthy candle identity to record.
-      throw new Error('Could not load the latest Binance candle: ' + (firstSnapError ? firstSnapError.message : 'unavailable'));
-    }
-
-    const refLast = primarySnap.bars[primarySnap.bars.length - 1];
-    candleCloseAt = new Date(refLast.closeTime + 1).toISOString();
+    const last15m = snap15m.bars[snap15m.bars.length - 1];
+    candleCloseAt = new Date(last15m.closeTime + 1).toISOString();
+    const binanceCloseUsdt = last15m.close;
     indicators = {
-      top_gainers: leaders,
-      top_gainers_window: CONFIG.RANK_WINDOW,
-      top_gainers_volume_pool: CONFIG.VOLUME_POOL_SIZE,
+      strategy: 'tokocrypto_btc_swing',
+      exit_basis: 'raw_price',
       position_mode: 'flat',
+      snapshot_at: new Date(snap15m.observedAt).toISOString(),
+      candle_open_at: new Date(last15m.openTime).toISOString(),
+      last_candle_is_closed: last15m.closeTime + 1 <= snap15m.observedAt,
+      binance_price_usdt: priceValue(binanceCloseUsdt),
+      atr_floor_tp_percent: Number(session.take_profit_percent),
+      atr_floor_trail_percent: Number(session.trailing_stop_percent || 0),
+      atr_floor_sl_percent: Number(session.stop_loss_percent),
       take_profit_percent: Number(session.take_profit_percent),
       trailing_stop_percent: Number(session.trailing_stop_percent || 0),
       stop_loss_percent: Number(session.stop_loss_percent),
-      snapshot_at: new Date(primarySnap.observedAt).toISOString(),
-      candle_open_at: new Date(refLast.openTime).toISOString(),
-      last_candle_is_closed: refLast.closeTime + 1 <= primarySnap.observedAt,
     };
-    if (latest && Date.parse(latest.candle_close_at) >= Date.parse(candleCloseAt)) return;
+    if (latest && latestCloseMs >= Date.parse(candleCloseAt)) return;
 
-    // Build 5m technical payloads for every podium coin that has >= 300 bars aligned to this candle.
-    let firstIndError = null;
-    const ready5m = [];
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
-      if (!c.snapshot5m) continue;
-      try {
-        const lastBar = c.snapshot5m.bars[c.snapshot5m.bars.length - 1];
-        if (new Date(lastBar.closeTime + 1).toISOString() !== candleCloseAt) {
-          throw new Error('Mismatched 5m candle timestamp for ' + c.symbol);
-        }
-        if (c.snapshot5m.bars.length < 300) throw new Error('Fewer than 300 candles for ' + c.symbol);
-        c.modelIndicators5m = technicalPayload(c.snapshot5m.bars, c.symbol, CONFIG.TIMEFRAME);
-        ready5m.push(c);
-      } catch (error) {
-        c.error = stageError('indicator_failed', error);
-        if (!firstIndError) firstIndError = c.error;
-      }
+    // Step 1: Closed 12h Macro Gate (cached per closed 12h candle -> max 2 Gemini calls/day).
+    let gate12h;
+    try {
+      gate12h = evaluate12hGate(properties, props);
+    } catch (error) {
+      throw error.code ? error : stageError('model_failed', error);
     }
-    if (!ready5m.length) {
-      throw firstIndError || stageError('indicator_failed', new Error('No podium coins had enough 5m candles'));
-    }
-
-    // Ask Gemini (5m) for all ready podium coins in parallel.
-    const primaryResults = askDecisionModelsBatch(props, ready5m.map(c => c.modelIndicators5m));
     let totalCost = 0;
     let costUnknown = false;
     function addCost(cost) {
       if (cost === null || cost === undefined) costUnknown = true;
       else totalCost += cost;
     }
-    let firstModelError = null;
-    const scored5m = [];
-    for (let i = 0; i < ready5m.length; i++) {
-      const c = ready5m[i];
-      if (primaryResults[i].ok) {
-        c.primaryAnswer = primaryResults[i].data;
-        addCost(c.primaryAnswer.cost);
-        scored5m.push(c);
-      } else {
-        const err = primaryResults[i].error;
-        if (err && err.openrouterCostUsd !== undefined) addCost(err.openrouterCostUsd);
-        c.error = err && err.code === 'invalid_model_response' ? err : stageError('model_failed', err);
-        if (!firstModelError) firstModelError = c.error;
+    addCost(gate12h.fromCache ? 0 : gate12h.cost);
+
+    const p12h = gate12h.buy;
+    const baseThreshold = Number(session.probability_threshold);
+    indicators.gate_12h_timeframe = CONFIG.GATE_TIMEFRAME;
+    indicators.gate_12h_min = CONFIG.GATE_MIN;
+    indicators.gate_12h_max = CONFIG.GATE_MAX;
+    indicators.gate_12h_close_at = new Date(gate12h.closeTime + 1).toISOString();
+    indicators.gate_12h_cached = gate12h.fromCache;
+    indicators.buy_probability_12h = r4(p12h);
+    indicators.mtf_indicators_12h = gate12h.indicators;
+
+    // Gate closed (< 70%): stand down immediately with 0 entry Gemini calls.
+    if (p12h < CONFIG.GATE_MIN - 1e-12) {
+      indicators.gate_12h_blocked = true;
+      indicators.required_entry_threshold = null;
+      let book;
+      try {
+        book = fetchTokocryptoOrderbook(properties);
+      } catch (error) {
+        throw stageError('market_data_failed', error);
       }
-    }
-    if (!scored5m.length) {
-      throw firstModelError || stageError('model_failed', new Error('All 5m model requests failed'));
+      indicators.implied_usdt_idr = r4(Number(book.mark) / Number(SCALE) / binanceCloseUsdt);
+      const active = currentSession(props);
+      if (!active || active.id !== session.id) return;
+
+      const row = {
+        session_id: session.id,
+        candle_close_at: candleCloseAt,
+        symbol: symbol,
+        rotation: null,
+        model_id: gate12h.model || fallbackModelId,
+        openrouter_cost_usd: costUnknown ? null : totalCost,
+        indicators: indicators,
+        buy_probability: null,
+        sell_probability: null,
+        selected_signal: null,
+        action: 'HOLD',
+        market: formatBookMarket(book, null),
+        mark_price: formatDecimal(book.mark),
+        quote_observed_at: book.observedAt,
+        cash_before: formatDecimal(balances.cash),
+        asset_before: formatDecimal(balances.asset),
+        cash_after: formatDecimal(balances.cash),
+        asset_after: formatDecimal(balances.asset),
+      };
+      insertRun(props, row);
+      setFlatSkipUntil(properties, Date.parse(candleCloseAt));
+      console.log(`${candleCloseAt} ${symbol} HOLD (12h gate blocked: ${(p12h * 100).toFixed(1)}% < ${(CONFIG.GATE_MIN * 100).toFixed(0)}%${gate12h.fromCache ? ', cached' : ''})`);
+      return;
     }
 
-    // Multi-timeframe confirmation: 2/3 (5m) + 1/3 (15m).
-    // Upper-bound pruning: only fetch 15m candles & call Gemini for coins that can mathematically reach threshold.
-    const thresholdNum = Number(session.probability_threshold);
-    const mtfQueue = [];
-    for (let i = 0; i < scored5m.length; i++) {
-      const c = scored5m[i];
-      if (shouldConfirmHigherTimeframe(c.primaryAnswer.buy, thresholdNum)) {
-        mtfQueue.push(c);
-      } else {
-        c.finalAnswer = c.primaryAnswer;
-        c.mtfChecked = false;
-        c.mtfSkipReason = 'below_primary_floor';
-      }
-    }
+    // Step 2: Gate open (>= 70%) -> compute dynamic entry threshold (75% -> 70% across 12h 70% -> 80%).
+    const requiredEntry = dynamicEntryThreshold(baseThreshold, p12h);
+    indicators.gate_12h_blocked = false;
+    indicators.required_entry_threshold = r4(requiredEntry);
 
-    let firstMtfError = null;
-    if (mtfQueue.length) {
-      const snaps15m = candleSnapshotsBatch(mtfQueue.map(c => c.symbol), CONFIG.CONFIRM_TIMEFRAME);
-      const ready15m = [];
-      for (let i = 0; i < mtfQueue.length; i++) {
-        const c = mtfQueue[i];
-        try {
-          if (!snaps15m[i].ok) throw snaps15m[i].error;
-          const confirmSnap = snaps15m[i].data;
-          if (confirmSnap.bars.length < CONFIG.CONFIRM_MIN_BARS) {
-            throw new Error(`Fewer than ${CONFIG.CONFIRM_MIN_BARS} ${CONFIG.CONFIRM_TIMEFRAME} candles for ${c.symbol}`);
-          }
-          c.confirmIndicators = technicalPayload(confirmSnap.bars, c.symbol, CONFIG.CONFIRM_TIMEFRAME);
-          ready15m.push(c);
-        } catch (error) {
-          c.error = stageError('indicator_failed', error);
-          if (!firstMtfError) firstMtfError = c.error;
-        }
-      }
-      if (ready15m.length) {
-        const confirmResults = askDecisionModelsBatch(props, ready15m.map(c => c.confirmIndicators));
-        for (let i = 0; i < ready15m.length; i++) {
-          const c = ready15m[i];
-          if (confirmResults[i].ok) {
-            c.confirmAnswer = confirmResults[i].data;
-            addCost(c.confirmAnswer.cost);
-            c.finalAnswer = blendDecisionAnswers(c.primaryAnswer, c.confirmAnswer);
-            c.mtfChecked = true;
-          } else {
-            const err = confirmResults[i].error;
-            if (err && err.openrouterCostUsd !== undefined) addCost(err.openrouterCostUsd);
-            c.error = err && err.code === 'invalid_model_response' ? err : stageError('model_failed', err);
-            if (!firstMtfError) firstMtfError = c.error;
-          }
-        }
-      }
-    }
-
-    // Pick the completed podium coin with the highest BUY score (tie-break by podium rank #1 > #2 > #3).
-    const completed = scored5m.filter(c => c.finalAnswer !== null);
-    if (!completed.length) {
-      throw firstMtfError || stageError('model_failed', new Error('15m confirmation failed for all qualifying coins'));
-    }
-    completed.sort((a, b) => b.finalAnswer.buy - a.finalAnswer.buy || a.rank - b.rank);
-    const selected = completed[0];
-    symbol = selected.symbol;
-    rotation = latest && symbol !== latest.symbol ? {
-      from_symbol: latest.symbol,
-      cash_before: formatDecimal(balances.cash),
-      quantity: '0',
-      cash_after: formatDecimal(balances.cash),
-    } : null;
-
-    const selLast = selected.snapshot5m.bars[selected.snapshot5m.bars.length - 1];
-    const candBySymbol = new Map(candidates.map(c => [c.symbol, c]));
-    indicators = {
-      top_gainers: leaders.map(l => {
-        const c = candBySymbol.get(l.symbol);
-        return {
-          symbol: l.symbol,
-          change_percent: l.change_percent,
-          quote_volume_usdt: l.quote_volume_usdt,
-          market_cap_rank: l.market_cap_rank,
-          buy_probability: c && c.finalAnswer ? r4(c.finalAnswer.buy) : null,
-          buy_probability_5m: c && c.primaryAnswer ? r4(c.primaryAnswer.buy) : null,
-          buy_probability_15m: c && c.confirmAnswer ? r4(c.confirmAnswer.buy) : null,
-          mtf_checked: Boolean(c && c.mtfChecked),
-        };
-      }),
-      top_gainers_window: CONFIG.RANK_WINDOW,
-      top_gainers_volume_pool: CONFIG.VOLUME_POOL_SIZE,
-      position_mode: 'flat',
-      take_profit_percent: Number(session.take_profit_percent),
-      trailing_stop_percent: Number(session.trailing_stop_percent || 0),
-      stop_loss_percent: Number(session.stop_loss_percent),
-      snapshot_at: new Date(selected.snapshot5m.observedAt).toISOString(),
-      candle_open_at: new Date(selLast.openTime).toISOString(),
-      last_candle_is_closed: selLast.closeTime + 1 <= selected.snapshot5m.observedAt,
-      mtf_timeframe: CONFIG.CONFIRM_TIMEFRAME,
-      mtf_weight_primary: r4(CONFIG.PRIMARY_WEIGHT),
-      mtf_weight_confirm: r4(CONFIG.CONFIRM_WEIGHT),
-      buy_probability_5m: r4(selected.primaryAnswer.buy),
-      mtf_checked: selected.mtfChecked,
-      buy_probability_15m: selected.mtfChecked ? r4(selected.confirmAnswer.buy) : null,
-      mtf_indicators: selected.mtfChecked ? selected.confirmIndicators : null,
-    };
-    if (!selected.mtfChecked && selected.mtfSkipReason) {
-      indicators.mtf_skip_reason = selected.mtfSkipReason;
-    }
-    // Save dashboard timing metadata without adding it to the model's input.
-    Object.assign(indicators, selected.modelIndicators5m);
-    answer = Object.assign({}, selected.finalAnswer, {
-      cost: costUnknown ? null : totalCost,
-    });
-
-    let market;
+    // Step 3: Fetch 1h candles (primary 2/3) + 4h closed candles (for ATR(14)%) in parallel.
+    let snap1h, snap4hClosed;
     try {
-      market = freshMarket(symbol, symbolInfo.get(symbol)); // After inference; use new ask/bid for paper fill.
+      snap1h = candleSnapshot(CONFIG.CANDLE_SYMBOL, CONFIG.PRIMARY_TIMEFRAME, false);
+      snap4hClosed = closedCandleSnapshot(CONFIG.CANDLE_SYMBOL, CONFIG.ATR_TIMEFRAME, CONFIG.ATR_CANDLE_COUNT, 30);
+    } catch (error) {
+      throw stageError('indicator_failed', error);
+    }
+    let ind1h, ind15m, atr4hPct, atrTargets;
+    try {
+      if (snap1h.bars.length < CONFIG.MIN_INDICATOR_BARS) {
+        throw new Error(`Fewer than ${CONFIG.MIN_INDICATOR_BARS} ${CONFIG.PRIMARY_TIMEFRAME} candles`);
+      }
+      if (snap15m.bars.length < CONFIG.MIN_INDICATOR_BARS) {
+        throw new Error(`Fewer than ${CONFIG.MIN_INDICATOR_BARS} ${CONFIG.CONFIRM_TIMEFRAME} candles`);
+      }
+      ind1h = technicalPayload(snap1h.bars, CONFIG.CANDLE_SYMBOL, CONFIG.PRIMARY_TIMEFRAME);
+      ind15m = technicalPayload(snap15m.bars, CONFIG.CANDLE_SYMBOL, CONFIG.CONFIRM_TIMEFRAME);
+      atr4hPct = calculateAtrPercent(snap4hClosed.bars, CONFIG.ATR_PERIOD);
+      atrTargets = computeAtrExitTargets(session, atr4hPct);
+    } catch (error) {
+      throw stageError('indicator_failed', error);
+    }
+
+    indicators.atr_4h_percent = r4(atr4hPct);
+    indicators.atr_tp_arm_percent = r4(atrTargets.tpArmRate);
+    indicators.atr_trail_percent = r4(atrTargets.trailRate);
+    indicators.atr_sl_percent = r4(atrTargets.slRate);
+    indicators.take_profit_percent = r4(atrTargets.tpArmRate);
+    indicators.trailing_stop_percent = r4(atrTargets.trailRate);
+    indicators.stop_loss_percent = r4(atrTargets.slRate);
+
+    // Ask Gemini 1h (weight 2/3).
+    let primaryAnswer;
+    try {
+      primaryAnswer = askDecisionModel(props, ind1h);
+      addCost(primaryAnswer.cost);
+    } catch (error) {
+      if (error && error.openrouterCostUsd !== undefined) addCost(error.openrouterCostUsd);
+      throw error.code ? error : stageError('model_failed', error);
+    }
+
+    // Upper-bound pruning: only call 15m if (2/3 * p1h + 1/3 * 1.0) >= requiredEntry.
+    let confirmAnswer = null;
+    let mtfChecked = false;
+    let mtfSkipReason = null;
+    let finalAnswer = primaryAnswer;
+    if (shouldConfirmHigherTimeframe(primaryAnswer.buy, requiredEntry)) {
+      try {
+        confirmAnswer = askDecisionModel(props, ind15m);
+        addCost(confirmAnswer.cost);
+        finalAnswer = blendDecisionAnswers(primaryAnswer, confirmAnswer);
+        mtfChecked = true;
+      } catch (error) {
+        if (error && error.openrouterCostUsd !== undefined) addCost(error.openrouterCostUsd);
+        throw error.code ? error : stageError('model_failed', error);
+      }
+    } else {
+      mtfSkipReason = 'below_primary_floor';
+    }
+
+    indicators.mtf_primary_timeframe = CONFIG.PRIMARY_TIMEFRAME;
+    indicators.mtf_timeframe = CONFIG.CONFIRM_TIMEFRAME;
+    indicators.mtf_weight_primary = r4(CONFIG.PRIMARY_WEIGHT);
+    indicators.mtf_weight_confirm = r4(CONFIG.CONFIRM_WEIGHT);
+    indicators.buy_probability_1h = r4(primaryAnswer.buy);
+    indicators.mtf_checked = mtfChecked;
+    indicators.buy_probability_15m = mtfChecked ? r4(confirmAnswer.buy) : null;
+    indicators.mtf_indicators = mtfChecked ? ind15m : null;
+    if (!mtfChecked && mtfSkipReason) indicators.mtf_skip_reason = mtfSkipReason;
+    // Store primary (1h) indicators at top level for the Model Inputs view.
+    Object.assign(indicators, ind1h);
+
+    answer = Object.assign({}, finalAnswer, { cost: costUnknown ? null : totalCost });
+
+    // Fetch live Tokocrypto BTC_IDR orderbook + rules after Gemini inference.
+    let book, rules;
+    try {
+      book = fetchTokocryptoOrderbook(properties);
+      rules = fetchTokocryptoRules(properties);
     } catch (error) {
       throw stageError('market_data_failed', error);
     }
-    const active = currentSession(props);
-    if (!active || active.id !== session.id) return; // Reset during inference.
+    indicators.implied_usdt_idr = r4(Number(book.mark) / Number(SCALE) / binanceCloseUsdt);
 
-    const result = buildRun(session, candleCloseAt, indicators, balances, answer, market);
-    result.rotation = rotation;
+    const active = currentSession(props);
+    if (!active || active.id !== session.id) return;
+
+    const result = buildBuyRun(session, symbol, candleCloseAt, indicators, balances, answer, requiredEntry, book, rules);
     insertRun(props, result);
     if (result.asset_after === '0') {
       setFlatSkipUntil(properties, Date.parse(candleCloseAt));
     } else {
       const entryAt = result.quote_observed_at || result.candle_close_at;
-      saveHoldingState(properties, session, symbol, entryAt, result.asset_after,
-        result.notional_usdt, result.fill_price, null, Date.parse(candleCloseAt));
+      saveHoldingState(
+        properties, session, symbol, entryAt, result.asset_after,
+        result.notional_usdt, result.fill_price, atrTargets,
+        null, null, Date.parse(candleCloseAt)
+      );
     }
-    const mtfNote = indicators.mtf_checked
-      ? ` [5m ${(indicators.buy_probability_5m * 100).toFixed(1)}% + ${CONFIG.CONFIRM_TIMEFRAME} ${(indicators.buy_probability_15m * 100).toFixed(1)}% -> ${(answer.buy * 100).toFixed(1)}%]`
-      : '';
-    const scanNote = indicators.top_gainers.length > 1
-      ? ' [scan: ' + indicators.top_gainers.map(g =>
-          `${g.symbol.slice(0, -4)} ${g.buy_probability === null ? 'err' : (g.buy_probability * 100).toFixed(1) + '%'}`
-        ).join(' | ') + ']'
-      : '';
+    const mtfNote = mtfChecked
+      ? ` [12h ${(p12h * 100).toFixed(1)}% -> req ${(requiredEntry * 100).toFixed(1)}% | 1h ${(primaryAnswer.buy * 100).toFixed(1)}% + 15m ${(confirmAnswer.buy * 100).toFixed(1)}% = ${(answer.buy * 100).toFixed(1)}%]`
+      : ` [12h ${(p12h * 100).toFixed(1)}% -> req ${(requiredEntry * 100).toFixed(1)}% | 1h ${(primaryAnswer.buy * 100).toFixed(1)}% (15m pruned)]`;
     console.log(`${candleCloseAt} ${symbol} ${result.action}` +
-      (result.skip_reason ? ` (${result.skip_reason})` : '') + mtfNote + scanNote);
+      (result.skip_reason ? ` (${result.skip_reason})` : '') + mtfNote +
+      ` [ATR4h ${atr4hPct.toFixed(2)}% -> TP +${(atrTargets.tpArmRate * 100).toFixed(2)}% / Trail ${(atrTargets.trailRate * 100).toFixed(2)}% / SL -${(atrTargets.slRate * 100).toFixed(2)}%, ${book.priceSource}]`);
   } catch (error) {
     if (session && candleCloseAt && balances && error.code &&
         ['indicator_failed', 'model_failed', 'invalid_model_response', 'market_data_failed'].includes(error.code)) {
@@ -469,7 +485,7 @@ function runPaperTrader() {
         insertRun(props, {
           session_id: session.id,
           symbol: symbol,
-          rotation: rotation,
+          rotation: null,
           candle_close_at: candleCloseAt,
           model_id: answer ? answer.model : error.modelId || fallbackModelId,
           openrouter_cost_usd: holding ? 0 : (answer ? answer.cost :
@@ -492,6 +508,84 @@ function runPaperTrader() {
   } finally {
     lock.releaseLock();
   }
+}
+
+// =============================================================================
+// Dynamic Gate, ATR Exit Sizing, and Caching Helpers
+// =============================================================================
+
+function dynamicEntryThreshold(baseThreshold, p12h) {
+  const relax = Math.min(CONFIG.ENTRY_RELAX_SPAN, Math.max(0, baseThreshold - 0.50));
+  const span = CONFIG.GATE_MAX - CONFIG.GATE_MIN;
+  const t = span > 0 ? Math.max(0, Math.min(1, (p12h - CONFIG.GATE_MIN) / span)) : 0;
+  return baseThreshold - relax * t;
+}
+
+function computeAtrExitTargets(session, atr4hPct) {
+  const atrRate = atr4hPct / 100;
+  const tpFloor = Number(session.take_profit_percent);
+  const trailFloor = Number(session.trailing_stop_percent || 0);
+  const slFloor = Number(session.stop_loss_percent);
+  const tpArmRate = Math.max(tpFloor, CONFIG.ATR_TP_MULT * atrRate);
+  const trailRate = trailFloor > 0 ? Math.max(trailFloor, CONFIG.ATR_TRAIL_MULT * atrRate) : 0;
+  const slRate = Math.max(slFloor, CONFIG.ATR_SL_MULT * atrRate);
+  return { atr4hPct, tpArmRate, trailRate, slRate };
+}
+
+function resolveLockedExitTargets(session, entry) {
+  const num = v => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+  const tpArmRate = num(entry.atr_tp_arm_percent) ?? Number(session.take_profit_percent);
+  const trailRate = num(entry.atr_trail_percent) ?? Number(session.trailing_stop_percent || 0);
+  const slRate = num(entry.atr_sl_percent) ?? Number(session.stop_loss_percent);
+  const atr4hPct = num(entry.atr_4h_percent);
+  return { atr4hPct, tpArmRate, trailRate, slRate };
+}
+
+function evaluate12hGate(properties, props) {
+  const snap = closedCandleSnapshot(CONFIG.CANDLE_SYMBOL, CONFIG.GATE_TIMEFRAME, CONFIG.GATE_CANDLE_COUNT, CONFIG.MIN_INDICATOR_BARS);
+  const lastClosed = snap.bars[snap.bars.length - 1];
+  const saved = properties.getProperty(GATE_12H_CACHE_KEY);
+  if (saved) {
+    try {
+      const cached = JSON.parse(saved);
+      if (cached && cached.closeTime === lastClosed.closeTime &&
+          typeof cached.buy === 'number' && Number.isFinite(cached.buy) &&
+          cached.requestedModel === CONFIG.MODEL) {
+        return {
+          closeTime: cached.closeTime,
+          buy: cached.buy,
+          sell: cached.sell,
+          choice: cached.choice,
+          model: cached.model || CONFIG.MODEL,
+          cost: 0,
+          fromCache: true,
+          indicators: cached.indicators || null,
+        };
+      }
+    } catch (_) { /* ignore stale cache */ }
+  }
+  const ind12h = technicalPayload(snap.bars, CONFIG.CANDLE_SYMBOL, CONFIG.GATE_TIMEFRAME);
+  const res = askDecisionModel(props, ind12h);
+  properties.setProperty(GATE_12H_CACHE_KEY, JSON.stringify({
+    closeTime: lastClosed.closeTime,
+    requestedModel: CONFIG.MODEL,
+    buy: res.buy,
+    sell: res.sell,
+    choice: res.choice,
+    model: res.model,
+    observedAt: new Date().toISOString(),
+    indicators: ind12h,
+  }));
+  return {
+    closeTime: lastClosed.closeTime,
+    buy: res.buy,
+    sell: res.sell,
+    choice: res.choice,
+    model: res.model,
+    cost: res.cost,
+    fromCache: false,
+    indicators: ind12h,
+  };
 }
 
 function shouldSkipFlat(properties) {
@@ -521,12 +615,12 @@ function readHoldingState(properties) {
     const now = Date.now();
     const until = Number(state && state.until);
     if (!state || typeof state.sessionId !== 'string' ||
-        typeof state.symbol !== 'string' || !state.symbol.endsWith('USDT') ||
+        state.symbol !== CONFIG.PAIR_SYMBOL ||
         typeof state.entryAt !== 'string' ||
         typeof state.asset !== 'string' || typeof state.entryUsdt !== 'string' ||
         typeof state.entryPrice !== 'string' || typeof state.sellFeeRate !== 'string' ||
-        typeof state.tp !== 'string' || typeof state.sl !== 'string' ||
-        typeof state.trail !== 'string' ||
+        typeof state.tpArmRate !== 'string' || typeof state.slRate !== 'string' ||
+        typeof state.trailRate !== 'string' ||
         !Number.isFinite(until) || until <= now ||
         until - now > candleIntervalMs(CONFIG.TIMEFRAME) + 5000) {
       return null;
@@ -537,8 +631,21 @@ function readHoldingState(properties) {
   }
 }
 
-// Preserves mid-5m trailing peaks across the 5m cache rollover for the exact same trade.
-function readCachedPeak(properties, sessionId, symbol, entryAt) {
+function readCachedPeakRaw(properties, sessionId, symbol, entryAt) {
+  const raw = properties.getProperty(HOLDING_STATE_KEY);
+  if (!raw) return null;
+  try {
+    const state = JSON.parse(raw);
+    if (state && state.sessionId === sessionId && state.symbol === symbol &&
+        state.entryAt === entryAt && state.peakRawPct !== null && state.peakRawPct !== undefined &&
+        Number.isFinite(Number(state.peakRawPct))) {
+      return Number(state.peakRawPct);
+    }
+  } catch (_) { return null; }
+  return null;
+}
+
+function readCachedPeakNet(properties, sessionId, symbol, entryAt) {
   const raw = properties.getProperty(HOLDING_STATE_KEY);
   if (!raw) return null;
   try {
@@ -547,14 +654,25 @@ function readCachedPeak(properties, sessionId, symbol, entryAt) {
         state.entryAt === entryAt && typeof state.peakNetPnlUsdt === 'string') {
       return signedDecimal(state.peakNetPnlUsdt);
     }
-  } catch (_) {
-    return null;
-  }
+  } catch (_) { return null; }
   return null;
 }
 
+function resolvePeakRawPct(properties, sessionId, symbol, entryAt, latest) {
+  const cached = readCachedPeakRaw(properties, sessionId, symbol, entryAt);
+  let db = null;
+  if (latest && latest.action === 'HOLD' && latest.symbol === symbol &&
+      latest.entry_at === entryAt && latest.peak_raw_percent !== null && latest.peak_raw_percent !== undefined &&
+      Number.isFinite(Number(latest.peak_raw_percent))) {
+    db = Number(latest.peak_raw_percent);
+  }
+  if (cached === null) return db;
+  if (db === null) return cached;
+  return Math.max(cached, db);
+}
+
 function resolvePeakNetPnl(properties, sessionId, symbol, entryAt, latest) {
-  const cachedPeak = readCachedPeak(properties, sessionId, symbol, entryAt);
+  const cachedPeak = readCachedPeakNet(properties, sessionId, symbol, entryAt);
   let dbPeak = null;
   if (latest && latest.action === 'HOLD' && latest.symbol === symbol &&
       latest.entry_at === entryAt && typeof latest.peak_net_pnl_usdt === 'string') {
@@ -565,15 +683,12 @@ function resolvePeakNetPnl(properties, sessionId, symbol, entryAt, latest) {
   return maxBig(cachedPeak, dbPeak);
 }
 
-function saveHoldingState(properties, session, symbol, entryAt, assetStr, entryUsdtStr, entryPriceStr, peakNetPnlStr, untilMs) {
+function saveHoldingState(properties, session, symbol, entryAt, assetStr, entryUsdtStr, entryPriceStr, targets, peakRawPct, peakNetPnlStr, untilMs) {
   clearFlatSkipUntil(properties);
   if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
     clearHoldingState(properties);
     return;
   }
-  const sellFeeRate = String(session.sell_fee_rate);
-  const trail = session.trailing_stop_percent !== undefined && session.trailing_stop_percent !== null
-    ? String(session.trailing_stop_percent) : '0';
   properties.setProperty(HOLDING_STATE_KEY, JSON.stringify({
     sessionId: String(session.id),
     symbol: symbol,
@@ -581,18 +696,22 @@ function saveHoldingState(properties, session, symbol, entryAt, assetStr, entryU
     asset: String(assetStr),
     entryUsdt: String(entryUsdtStr),
     entryPrice: String(entryPriceStr),
-    sellFeeRate: sellFeeRate,
-    tp: String(session.take_profit_percent),
-    trail: trail,
-    sl: String(session.stop_loss_percent),
+    sellFeeRate: String(session.sell_fee_rate),
+    tpArmRate: String(targets.tpArmRate),
+    trailRate: String(targets.trailRate),
+    slRate: String(targets.slRate),
+    peakRawPct: peakRawPct === null || peakRawPct === undefined ? null : String(peakRawPct),
     peakNetPnlUsdt: peakNetPnlStr === null || peakNetPnlStr === undefined ? null : String(peakNetPnlStr),
     until: untilMs,
   }));
 }
 
-function updateHoldingPeak(properties, state, peakNetPnlStr) {
+function updateHoldingPeak(properties, state, peakRawPct, peakNetPnlStr) {
   properties.setProperty(HOLDING_STATE_KEY, JSON.stringify(
-    Object.assign({}, state, { peakNetPnlUsdt: String(peakNetPnlStr) })
+    Object.assign({}, state, {
+      peakRawPct: String(peakRawPct),
+      peakNetPnlUsdt: String(peakNetPnlStr),
+    })
   ));
 }
 
@@ -600,15 +719,17 @@ function clearHoldingState(properties) {
   properties.deleteProperty(HOLDING_STATE_KEY);
 }
 
+// =============================================================================
+// Secrets, HTTP, Supabase, Binance, and Tokocrypto Orderbook Clients
+// =============================================================================
+
 function readSecrets() {
   const properties = PropertiesService.getScriptProperties();
   const result = {
     supabaseUrl: properties.getProperty('SUPABASE_URL'),
     supabaseKey: properties.getProperty('SUPABASE_SECRET_KEY'),
     openRouterKey: properties.getProperty('OPENROUTER_API_KEY'),
-    coinGeckoKey: (properties.getProperty('COINGECKO_DEMO_API_KEY') || '').trim(),
   };
-  if (!result.coinGeckoKey) throw new Error('Set COINGECKO_DEMO_API_KEY in Script Properties');
   if (!result.supabaseUrl || !result.supabaseKey || !result.openRouterKey) {
     throw new Error('Set SUPABASE_URL, SUPABASE_SECRET_KEY, OPENROUTER_API_KEY in Script Properties');
   }
@@ -647,24 +768,6 @@ function requestJson(url, options) {
   return parseJsonResponse(response);
 }
 
-function requestJsonBatch(requests) {
-  if (!requests.length) return [];
-  if (requests.length === 1 || typeof UrlFetchApp === 'undefined' ||
-      typeof UrlFetchApp.fetchAll !== 'function') {
-    return requests.map(req => {
-      try { return { ok: true, data: requestJson(req.url, req.options) }; }
-      catch (error) { return { ok: false, error: error }; }
-    });
-  }
-  const responses = UrlFetchApp.fetchAll(requests.map(req =>
-    Object.assign({ url: req.url, muteHttpExceptions: true }, req.options || {})
-  ));
-  return responses.map(response => {
-    try { return { ok: true, data: parseJsonResponse(response) }; }
-    catch (error) { return { ok: false, error: error }; }
-  });
-}
-
 function binanceJson(path) {
   const url = CONFIG.BINANCE_URL + path;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -677,25 +780,233 @@ function binanceJson(path) {
   }
 }
 
-function binanceJsonBatch(paths) {
-  const results = new Array(paths.length);
-  let pending = paths.map((_, idx) => idx);
-  for (let attempt = 0; attempt < 3 && pending.length; attempt++) {
-    const batch = requestJsonBatch(pending.map(idx => ({ url: CONFIG.BINANCE_URL + paths[idx] })));
-    const nextPending = [];
-    for (let i = 0; i < pending.length; i++) {
-      const idx = pending[i];
-      const res = batch[i];
-      if (!res.ok && (res.error.status === 418 || res.error.status === 429) && attempt < 2) {
-        nextPending.push(idx);
-      } else {
-        results[idx] = res;
+function tokocryptoJson(path) {
+  const url = CONFIG.TOKOCRYPTO_URL + path;
+  const opts = { headers: { Accept: 'application/json' } };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = requestJson(url, opts);
+      if (res && typeof res.code === 'number' && res.code !== 0) {
+        throw new Error(`Tokocrypto code ${res.code}: ${res.msg || 'error'}`);
       }
+      return res;
+    } catch (error) {
+      if (error.status !== 429 || attempt === 1) throw error;
+      Utilities.sleep(500);
     }
-    pending = nextPending;
-    if (pending.length) Utilities.sleep(500);
   }
-  return results;
+}
+
+function fetchUsdIdrRate(properties) {
+  const now = Date.now();
+  const saved = properties.getProperty(USD_IDR_FX_KEY);
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved);
+      if (parsed && Number.isFinite(parsed.rate) && parsed.rate > 1000 &&
+          Number.isFinite(parsed.fetchedAt) && now - parsed.fetchedAt < CONFIG.FX_CACHE_MS) {
+        return parsed.rate;
+      }
+    } catch (_) { /* refresh */ }
+  }
+  const data = requestJson(CONFIG.FX_URL);
+  const rate = Number(data && data.rates && data.rates.IDR);
+  if (!Number.isFinite(rate) || rate < 1000) throw new Error('Invalid USD/IDR fallback FX rate');
+  properties.setProperty(USD_IDR_FX_KEY, JSON.stringify({ rate, fetchedAt: now }));
+  return rate;
+}
+
+function fetchTokocryptoOrderbook(properties) {
+  try {
+    const res = tokocryptoJson(`/open/v1/market/depth?symbol=${encodeURIComponent(CONFIG.PAIR_SYMBOL)}&limit=${CONFIG.DEPTH_LIMIT}`);
+    const data = res && res.data;
+    if (!data || !Array.isArray(data.bids) || !Array.isArray(data.asks) ||
+        !data.bids.length || !data.asks.length) {
+      throw new Error('Empty Tokocrypto BTC_IDR orderbook');
+    }
+    const bids = data.bids.map(lvl => ({ price: decimal(lvl[0]), qty: decimal(lvl[1]) }))
+      .filter(lvl => lvl.price > ZERO && lvl.qty > ZERO);
+    const asks = data.asks.map(lvl => ({ price: decimal(lvl[0]), qty: decimal(lvl[1]) }))
+      .filter(lvl => lvl.price > ZERO && lvl.qty > ZERO);
+    if (!bids.length || !asks.length) throw new Error('Invalid Tokocrypto depth levels');
+    const bid = bids[0].price;
+    const ask = asks[0].price;
+    if (bid <= ZERO || ask < bid) throw new Error('Bad Tokocrypto bid/ask spread');
+    const mark = (bid + ask) / BigInt(2);
+    const spreadPercent = r4(Number((ask - bid) * BigInt(1000000) / mark) / 10000);
+    return {
+      symbol: CONFIG.PAIR_SYMBOL,
+      baseAsset: CONFIG.BASE_ASSET,
+      quoteAsset: CONFIG.QUOTE_ASSET,
+      bid, ask, mark, bids, asks,
+      spreadPercent,
+      priceSource: 'tokocrypto_orderbook',
+      observedAt: new Date().toISOString(),
+    };
+  } catch (tokoError) {
+    // Transparent fallback if Tokocrypto's edge is temporarily unavailable from Google Cloud IPs.
+    const book = binanceJson(`/api/v3/ticker/bookTicker?symbol=${encodeURIComponent(CONFIG.CANDLE_SYMBOL)}`);
+    const fx = fetchUsdIdrRate(properties);
+    const rawMidUsd = (Number(book.bidPrice) + Number(book.askPrice)) / 2;
+    if (!Number.isFinite(rawMidUsd) || rawMidUsd <= 0) {
+      throw new Error('Both Tokocrypto depth and Binance fallback failed: ' + tokoError.message);
+    }
+    const midIdr = Math.round(rawMidUsd * fx);
+    const bidNum = Math.round(midIdr * (1 - CONFIG.FALLBACK_HALF_SPREAD));
+    const askNum = Math.round(midIdr * (1 + CONFIG.FALLBACK_HALF_SPREAD));
+    const bid = decimal(String(bidNum));
+    const ask = decimal(String(askNum));
+    const mark = decimal(String(midIdr));
+    const hugeQty = decimal('10');
+    return {
+      symbol: CONFIG.PAIR_SYMBOL,
+      baseAsset: CONFIG.BASE_ASSET,
+      quoteAsset: CONFIG.QUOTE_ASSET,
+      bid, ask, mark,
+      bids: [{ price: bid, qty: hugeQty }],
+      asks: [{ price: ask, qty: hugeQty }],
+      spreadPercent: r4(CONFIG.FALLBACK_HALF_SPREAD * 200),
+      priceSource: 'binance_usdt_fx_fallback',
+      fallbackReason: String(tokoError.message || 'unavailable').slice(0, 120),
+      observedAt: new Date().toISOString(),
+    };
+  }
+}
+
+function fetchTokocryptoRules(properties) {
+  const now = Date.now();
+  const saved = properties.getProperty(TOKOCRYPTO_RULES_KEY);
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved);
+      if (parsed && parsed.rules && Number.isFinite(parsed.fetchedAt) &&
+          now - parsed.fetchedAt < CONFIG.SYMBOL_CACHE_MS) {
+        return parseRulesObject(parsed.rules);
+      }
+    } catch (_) { /* refresh */ }
+  }
+  try {
+    const res = tokocryptoJson('/open/v1/common/symbols');
+    const list = res && res.data && res.data.list;
+    const sym = Array.isArray(list) ? list.find(s => s.symbol === CONFIG.PAIR_SYMBOL) : null;
+    if (sym && Array.isArray(sym.filters)) {
+      const lot = sym.filters.find(f => f.filterType === 'LOT_SIZE');
+      const mLot = sym.filters.find(f => f.filterType === 'MARKET_LOT_SIZE');
+      const notional = sym.filters.find(f => f.filterType === 'NOTIONAL' || f.filterType === 'MIN_NOTIONAL');
+      const step = (lot && Number(lot.stepSize) > 0 ? lot.stepSize : DEFAULT_BTC_IDR_RULES.step);
+      const minQty = (lot && Number(lot.minQty) > 0 ? lot.minQty : DEFAULT_BTC_IDR_RULES.minQty);
+      const maxCandidates = [lot && lot.maxQty, mLot && mLot.maxQty].filter(v => Number(v) > 0).map(Number);
+      const maxQty = maxCandidates.length ? String(Math.min.apply(null, maxCandidates)) : DEFAULT_BTC_IDR_RULES.maxQty;
+      const minNotional = (notional && Number(notional.minNotional) > 0 ? notional.minNotional : DEFAULT_BTC_IDR_RULES.minNotional);
+      const maxNotional = (notional && Number(notional.maxNotional) > 0 ? notional.maxNotional : DEFAULT_BTC_IDR_RULES.maxNotional);
+      const rules = { step, minQty, maxQty, minNotional, maxNotional };
+      properties.setProperty(TOKOCRYPTO_RULES_KEY, JSON.stringify({ fetchedAt: now, rules }));
+      return parseRulesObject(rules);
+    }
+  } catch (_) { /* fall back to verified live constants */ }
+  return parseRulesObject(DEFAULT_BTC_IDR_RULES);
+}
+
+function parseRulesObject(r) {
+  return {
+    step: decimal(r.step),
+    minQty: decimal(r.minQty),
+    maxQty: decimal(r.maxQty),
+    minNotional: decimal(r.minNotional),
+    maxNotional: r.maxNotional ? decimal(r.maxNotional) : null,
+  };
+}
+
+// Walks live ask levels to compute exact volume-weighted fill price for a Market BUY.
+// Guarantees notional === fillPrice * quantity / SCALE (exact 24-decimal PostgreSQL match).
+function walkAsksForCash(asks, cashBudget, maxCash, step, fallbackAsk) {
+  if (cashBudget <= ZERO || step <= ZERO) {
+    return { quantity: ZERO, fillPrice: fallbackAsk, notional: ZERO, slippagePercent: 0 };
+  }
+  let remCash = cashBudget;
+  let estQty = ZERO;
+  let lastPrice = fallbackAsk;
+  for (let i = 0; i < asks.length && remCash > ZERO; i++) {
+    const lvl = asks[i];
+    lastPrice = lvl.price;
+    const lvlCost = lvl.price * lvl.qty / SCALE;
+    if (lvlCost <= remCash) {
+      estQty += lvl.qty;
+      remCash -= lvlCost;
+    } else {
+      estQty += remCash * SCALE / lvl.price;
+      remCash = ZERO;
+    }
+  }
+  if (remCash > ZERO && lastPrice > ZERO) {
+    estQty += remCash * SCALE / lastPrice;
+  }
+  let quantity = estQty / step * step;
+  while (quantity > ZERO) {
+    const exec = walkSideForQuantity(asks, quantity, fallbackAsk);
+    const notional = exec.vwap * quantity / SCALE;
+    if (notional <= maxCash) {
+      const topAsk = asks.length ? asks[0].price : fallbackAsk;
+      const slip = topAsk > ZERO ? r4(Number((exec.vwap - topAsk) * BigInt(1000000) / topAsk) / 10000) : 0;
+      return { quantity, fillPrice: exec.vwap, notional, slippagePercent: Math.max(0, slip) };
+    }
+    quantity -= step;
+  }
+  return { quantity: ZERO, fillPrice: fallbackAsk, notional: ZERO, slippagePercent: 0 };
+}
+
+function walkBidsForQuantity(bids, quantity, fallbackBid) {
+  const exec = walkSideForQuantity(bids, quantity, fallbackBid);
+  const topBid = bids.length ? bids[0].price : fallbackBid;
+  const slip = topBid > ZERO ? r4(Number((topBid - exec.vwap) * BigInt(1000000) / topBid) / 10000) : 0;
+  return { vwap: exec.vwap, grossProceeds: exec.vwap * quantity / SCALE, slippagePercent: Math.max(0, slip) };
+}
+
+function walkSideForQuantity(levels, quantity, fallbackPrice) {
+  if (quantity <= ZERO || !levels || !levels.length) return { vwap: fallbackPrice };
+  let rem = quantity;
+  let totalCost = ZERO;
+  let lastPrice = fallbackPrice;
+  for (let i = 0; i < levels.length && rem > ZERO; i++) {
+    const lvl = levels[i];
+    lastPrice = lvl.price;
+    const take = rem < lvl.qty ? rem : lvl.qty;
+    totalCost += take * lvl.price / SCALE;
+    rem -= take;
+  }
+  if (rem > ZERO) {
+    totalCost += rem * lastPrice / SCALE;
+  }
+  const vwap = totalCost * SCALE / quantity;
+  return { vwap: vwap > ZERO ? vwap : fallbackPrice };
+}
+
+function formatBookMarket(book, rules, extra) {
+  const out = {
+    bid_price: formatDecimal(book.bid),
+    ask_price: formatDecimal(book.ask),
+    mark_price: formatDecimal(book.mark),
+    spread_percent: book.spreadPercent,
+    price_source: book.priceSource,
+  };
+  if (book.fallbackReason) out.fallback_reason = book.fallbackReason;
+  if (rules) {
+    out.quantity_step = formatDecimal(rules.step);
+    out.min_quantity = formatDecimal(rules.minQty);
+    out.max_quantity = formatDecimal(rules.maxQty);
+    out.min_notional = formatDecimal(rules.minNotional);
+    out.max_notional = rules.maxNotional === null ? null : formatDecimal(rules.maxNotional);
+  }
+  if (extra) Object.assign(out, extra);
+  return out;
+}
+
+function tryFreshBinancePrice() {
+  try {
+    const last = binanceJson(`/api/v3/ticker/price?symbol=${encodeURIComponent(CONFIG.CANDLE_SYMBOL)}`);
+    const val = Number(last && last.price);
+    return Number.isFinite(val) && val > 0 ? priceValue(val) : null;
+  } catch (_) { return null; }
 }
 
 function supabaseRequest(props, table, query, method, body) {
@@ -711,7 +1022,7 @@ function supabaseRequest(props, table, query, method, body) {
 }
 
 function currentSession(props) {
-  const select = 'id,timeframe,initial_cash_usdt::text,' +
+  const select = 'id,timeframe,quote_currency,initial_cash_usdt::text,' +
     'probability_threshold::text,min_trade_fraction::text,max_trade_fraction::text,' +
     'minimum_trade_usdt::text,buy_fee_rate::text,sell_fee_rate::text,' +
     'take_profit_percent::text,trailing_stop_percent::text,stop_loss_percent::text';
@@ -722,7 +1033,9 @@ function currentSession(props) {
 
 function latestRun(props, sessionId) {
   const select = 'candle_close_at,symbol,action,model_id,cash_after::text,asset_after::text,' +
-    'peak_net_pnl_usdt:indicators->>peak_net_pnl_usdt,entry_at:indicators->>entry_at';
+    'peak_raw_percent:indicators->>peak_raw_percent,' +
+    'peak_net_pnl_usdt:indicators->>peak_net_pnl_usdt,' +
+    'entry_at:indicators->>entry_at';
   const rows = supabaseRequest(props, 'ai_paper_trader_runs',
     `?select=${encodeURIComponent(select)}&session_id=eq.${sessionId}` +
     '&order=candle_close_at.desc&limit=1');
@@ -730,8 +1043,14 @@ function latestRun(props, sessionId) {
 }
 
 function latestBuyRun(props, sessionId, symbol) {
+  const select = 'notional_usdt::text,fill_price::text,candle_close_at,quote_observed_at,' +
+    'atr_4h_percent:indicators->>atr_4h_percent,' +
+    'atr_tp_arm_percent:indicators->>atr_tp_arm_percent,' +
+    'atr_trail_percent:indicators->>atr_trail_percent,' +
+    'atr_sl_percent:indicators->>atr_sl_percent,' +
+    'binance_price_usdt:indicators->>binance_price_usdt';
   const rows = supabaseRequest(props, 'ai_paper_trader_runs',
-    `?select=notional_usdt::text,fill_price::text,candle_close_at,quote_observed_at` +
+    `?select=${encodeURIComponent(select)}` +
     `&session_id=eq.${sessionId}&symbol=eq.${encodeURIComponent(symbol)}&action=eq.BUY` +
     '&order=candle_close_at.desc&limit=1');
   return rows[0] || null;
@@ -741,8 +1060,6 @@ function insertRun(props, row) {
   try {
     return supabaseRequest(props, 'ai_paper_trader_runs', '', 'post', row);
   } catch (error) {
-    // An insert can succeed even when GAS loses the HTTP response. Read back
-    // this candle before considering a retry; never submit a second trade.
     const rows = supabaseRequest(props, 'ai_paper_trader_runs',
       `?select=id,action&session_id=eq.${row.session_id}` +
       `&candle_close_at=eq.${encodeURIComponent(row.candle_close_at)}&limit=1`);
@@ -751,303 +1068,92 @@ function insertRun(props, row) {
   }
 }
 
-function topMarketCaps(coinGeckoKey) {
-  const properties = PropertiesService.getScriptProperties();
-  const cacheKey = 'COINGECKO_TOP100_V3';
-  const cooldownKey = 'COINGECKO_RETRY_AT';
-  const now = Date.now();
-  const saved = properties.getProperty(cacheKey);
-  if (saved) {
-    try {
-      const { fetchedAt, coins } = JSON.parse(saved);
-      if (Number.isFinite(fetchedAt) && fetchedAt <= now && now - fetchedAt < CONFIG.CAP_CACHE_MS) {
-        return validateFilteredCaps(coins);
-      }
-    } catch (_) {
-      console.warn('Invalid stored CoinGecko list. Fetching a new one.');
-    }
-  }
-  const retryAt = Number(properties.getProperty(cooldownKey));
-  if (retryAt > now) {
-    throw new Error('CoinGecko rate limit. Retry after ' + new Date(retryAt).toISOString());
-  }
-  const topUrl = 'https://api.coingecko.com/api/v3/coins/markets' +
-    '?vs_currency=usd&order=market_cap_desc&per_page=100&page=1';
-  const headers = { 'x-cg-demo-api-key': coinGeckoKey };
-  let coins;
-  const excludedLists = [];
-  try {
-    coins = requestJson(topUrl, { headers });
-    for (const category of CONFIG.EXCLUDED_CATEGORIES) {
-      const url = 'https://api.coingecko.com/api/v3/coins/markets' +
-        `?vs_currency=usd&category=${encodeURIComponent(category)}&order=market_cap_desc&per_page=100&page=1`;
-      excludedLists.push({ category, list: requestJson(url, { headers }) });
-    }
-  } catch (error) {
-    // Do not spend trigger runtime sleeping or repeatedly retrying a 429.
-    if (error.retryAt !== undefined) {
-      const until = Number.isFinite(error.retryAt) && error.retryAt > now
-        ? error.retryAt : Date.now() + 60000;
-      properties.setProperty(cooldownKey, String(until));
-      throw new Error('CoinGecko HTTP 429. Retry after ' + new Date(until).toISOString());
-    }
-    throw new Error('CoinGecko top 100 unavailable: ' + error.message);
-  }
-  const excludedIds = new Set();
-  for (const item of excludedLists) {
-    for (const id of validateExcludedIds(item.list, item.category)) excludedIds.add(id);
-  }
-  const { ranks, compact } = validateMarketCaps(coins, excludedIds);
-  // Keep only the two public fields we need, well below the property size limit.
-  properties.setProperty(cacheKey, JSON.stringify({ fetchedAt: Date.now(), coins: compact }));
-  if (retryAt) properties.deleteProperty(cooldownKey);
-  return ranks;
-}
+// =============================================================================
+// Position Check (RAW Price % against Locked 4h ATR Exits) & Run Builders
+// =============================================================================
 
-function validateExcludedIds(coins, category) {
-  if (!Array.isArray(coins) || !coins.length) {
-    throw new Error(`Incomplete CoinGecko ${category} list`);
-  }
-  const ids = new Set();
-  for (const coin of coins) {
-    if (!coin || typeof coin.id !== 'string' || !coin.id.trim()) {
-      throw new Error(`Invalid CoinGecko ${category} list`);
-    }
-    ids.add(coin.id.trim());
-  }
-  return ids;
-}
-
-function validateMarketCaps(coins, stableIds) {
-  // A partial list could cause a wrong selection. Never widen to all Binance pairs.
-  if (!Array.isArray(coins) || coins.length !== 100) throw new Error('Incomplete CoinGecko top 100');
-  const seenRanks = new Set();
-  const compact = [];
-  for (const coin of coins) {
-    const rank = coin.market_cap_rank;
-    if (!Number.isInteger(rank) || rank < 1 || rank > 100 || seenRanks.has(rank) ||
-        typeof coin.symbol !== 'string' || !coin.symbol.trim() ||
-        typeof coin.id !== 'string' || !coin.id.trim()) {
-      throw new Error('Invalid CoinGecko top 100');
-    }
-    seenRanks.add(rank);
-    if (stableIds && stableIds.has(coin.id.trim())) continue;
-    compact.push({ symbol: coin.symbol.trim(), market_cap_rank: rank });
-  }
-  return { ranks: validateFilteredCaps(compact), compact };
-}
-
-function validateFilteredCaps(coins) {
-  if (!Array.isArray(coins) || coins.length < 3 || coins.length > 100) {
-    throw new Error('Invalid cached CoinGecko list');
-  }
-  const seenRanks = new Set();
-  const byAsset = new Map();
-  for (const coin of coins) {
-    const rank = coin.market_cap_rank;
-    if (!Number.isInteger(rank) || rank < 1 || rank > 100 || seenRanks.has(rank) ||
-        typeof coin.symbol !== 'string' || !coin.symbol.trim()) {
-      throw new Error('Invalid CoinGecko top 100');
-    }
-    seenRanks.add(rank);
-    const asset = coin.symbol.trim().toUpperCase();
-    if (byAsset.has(asset)) throw new Error('Ambiguous CoinGecko ticker: ' + asset);
-    byAsset.set(asset, rank);
-  }
-  return byAsset;
-}
-
-function rankingWindow(windowSize) {
-  const value = typeof windowSize === 'string' ? windowSize.trim() : '';
-  const match = /^([1-9]\d*)([mhd])$/.exec(value);
-  const amount = match ? Number(match[1]) : 0;
-  const valid = match && (
-    (match[2] === 'm' && amount <= 59) ||
-    (match[2] === 'h' && amount <= 23) ||
-    (match[2] === 'd' && amount <= 7)
-  );
-  if (!valid) throw new Error('Unsupported Binance ranking window: ' + windowSize);
-  return value;
-}
-
-function rankGainers(coinGeckoKey, symbolMap) {
-  const windowSize = rankingWindow(CONFIG.RANK_WINDOW);
-  const ranks = topMarketCaps(coinGeckoKey);
-  const exchange = binanceJson('/api/v3/exchangeInfo?symbolStatus=TRADING&showPermissionSets=false');
-  if (!exchange || !Array.isArray(exchange.symbols)) {
-    throw new Error('Binance ranking data unavailable');
-  }
-  if (symbolMap) {
-    for (const s of exchange.symbols) {
-      if (s.status === 'TRADING' && s.isSpotTradingAllowed && s.quoteAsset === 'USDT') {
-        symbolMap.set(s.symbol, s);
-      }
-    }
-  }
-  const pairs = exchange.symbols.filter(s =>
-    s.status === 'TRADING' && s.isSpotTradingAllowed && s.quoteAsset === 'USDT' &&
-    ranks.has(s.baseAsset));
-  // An incomplete ranking must not trigger a sale.
-  if (pairs.length < 3) throw new Error('Incomplete Binance spot market list');
-  if (pairs.length > 100) throw new Error('Too many Binance spot pairs for rolling ticker');
-  const symbols = encodeURIComponent(JSON.stringify(pairs.map(p => p.symbol)));
-  const tickers = binanceJson(`/api/v3/ticker?symbols=${symbols}&windowSize=${encodeURIComponent(windowSize)}`);
-  if (!Array.isArray(tickers)) throw new Error('Binance ranking data unavailable');
-  const tickerBySymbol = new Map(tickers.map(t => [t.symbol, t]));
-  const items = pairs.map(pair => {
-    const ticker = tickerBySymbol.get(pair.symbol);
-    const rawPct = ticker && ticker.priceChangePercent;
-    const rawVol = ticker && ticker.quoteVolume;
-    if (typeof rawPct !== 'string' || !rawPct.trim() || !Number.isFinite(Number(rawPct))) {
-      throw new Error(`Missing ${windowSize} change for ${pair.symbol}`);
-    }
-    const vol = typeof rawVol === 'string' && rawVol.trim() && Number.isFinite(Number(rawVol)) && Number(rawVol) >= 0
-      ? Math.round(Number(rawVol)) : 0;
-    return {
-      symbol: pair.symbol,
-      change_percent: Number(rawPct),
-      quote_volume_usdt: vol,
-      market_cap_rank: ranks.get(pair.baseAsset),
-    };
-  });
-  // Stage 1 (crowd filter): keep Top N most-traded coins by quoteVolume in the window.
-  let pool = items;
-  if (CONFIG.VOLUME_POOL_SIZE > 0 && items.length > CONFIG.VOLUME_POOL_SIZE) {
-    pool = items.slice().sort((a, b) =>
-      b.quote_volume_usdt - a.quote_volume_usdt ||
-      a.market_cap_rank - b.market_cap_rank ||
-      (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0)
-    ).slice(0, CONFIG.VOLUME_POOL_SIZE);
-  }
-  // Stage 2 (momentum filter): sort the liquid pool by rolling gain descending.
-  pool.sort((a, b) =>
-    b.change_percent - a.change_percent ||
-    b.quote_volume_usdt - a.quote_volume_usdt ||
-    (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0)
-  );
-  return pool;
-}
-
-function topGainers(coinGeckoKey, symbolMap) {
-  return rankGainers(coinGeckoKey, symbolMap).slice(0, 3);
-}
-
-function latestCandleTime(symbol) {
-  const interval = candleIntervalMs(CONFIG.TIMEFRAME);
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
-      `&interval=${CONFIG.TIMEFRAME}&limit=1`);
-    const observedAt = Date.now();
-    if (!Array.isArray(raw) || !raw.length) throw new Error('Binance klines were empty');
-    const expectedOpen = Math.floor(observedAt / interval) * interval;
-    const k = raw[raw.length - 1];
-    const openTime = Number(k[0]), closeTime = Number(k[6]);
-    if (Number.isFinite(openTime) && Number.isFinite(closeTime) &&
-        openTime === expectedOpen && closeTime === openTime + interval - 1) {
-      return { openTime, closeTime, observedAt };
-    }
-    if (attempt < 2) Utilities.sleep(1500);
-  }
-  throw new Error(`Latest ${CONFIG.TIMEFRAME} candle timestamp is unavailable`);
-}
-
-function freshBookQuote(instrument) {
-  const pair = encodeURIComponent(instrument);
-  const book = binanceJson(`/api/v3/ticker/bookTicker?symbol=${pair}`);
-  if (book.symbol !== instrument) {
-    throw new Error('Invalid or unavailable spot book quote for ' + instrument);
-  }
-  const bid = decimal(book.bidPrice), ask = decimal(book.askPrice);
-  if (bid <= ZERO || ask < bid) throw new Error('Bad Binance bid/ask price');
-  return {
-    symbol: instrument,
-    baseAsset: instrument.slice(0, -4),
-    bid, ask,
-    observedAt: new Date().toISOString(),
-  };
-}
-
-function freshMarkPrice(instrument) {
-  const pair = encodeURIComponent(instrument);
-  const last = binanceJson(`/api/v3/ticker/price?symbol=${pair}`);
-  if (last.symbol !== instrument) {
-    throw new Error('Invalid or unavailable spot mark price for ' + instrument);
-  }
-  const mark = decimal(last.price);
-  if (mark <= ZERO) throw new Error('Bad Binance mark price');
-  return mark;
-}
-
-function freshQuote(instrument) {
-  const book = freshBookQuote(instrument);
-  return Object.assign({}, book, { mark: freshMarkPrice(instrument) });
-}
-
-function positionCheck(session, balances, entry, bid, prevPeakUsdt) {
-  const sellFeeRateStr = session.sell_fee_rate;
+function positionCheck(exitCfg, balances, entry, exitBid, prevPeakRawPct, prevPeakNetUsdt) {
+  const sellFeeRateStr = String(exitCfg.sell_fee_rate);
   const sellFeeRate = decimal(sellFeeRateStr);
   const entryUsdt = decimal(entry.notional_usdt);
   const entryPrice = decimal(entry.fill_price);
-  if (entryUsdt <= ZERO) throw new Error('Invalid entry cost for held position');
-  const grossProceeds = bid * balances.asset / SCALE;
+  if (entryUsdt <= ZERO || entryPrice <= ZERO) throw new Error('Invalid entry cost for held position');
+
+  const grossProceeds = exitBid * balances.asset / SCALE;
   if (grossProceeds <= ZERO) throw new Error('Invalid exit value for held position');
   const exitFee = grossProceeds * sellFeeRate / SCALE;
   const netProceeds = grossProceeds - exitFee;
   const netPnlUsdt = netProceeds - entryUsdt;
-  const tpRate = decimal(session.take_profit_percent);
-  const slRate = decimal(session.stop_loss_percent);
-  const trailRateStr = session.trailing_stop_percent !== undefined && session.trailing_stop_percent !== null
-    ? session.trailing_stop_percent : '0';
-  const trailRate = decimal(trailRateStr);
-  const tpTargetUsdt = entryUsdt * tpRate / SCALE;
-  const slTargetUsdt = entryUsdt * slRate / SCALE;
-  const peakNetPnlUsdt = prevPeakUsdt !== null && prevPeakUsdt !== undefined && prevPeakUsdt > netPnlUsdt
-    ? prevPeakUsdt : netPnlUsdt;
-  const trailingEnabled = trailRate > ZERO;
-  const trailingArmed = trailingEnabled && peakNetPnlUsdt >= tpTargetUsdt;
-  let trailingFloorUsdt = null;
+  const pctOfEntry = val => r4(Number(val * BigInt(1000000) / entryUsdt) / 10000);
+  const netPnlPercent = pctOfEntry(netPnlUsdt);
+  const peakNetPnlUsdt = prevPeakNetUsdt !== null && prevPeakNetUsdt !== undefined && prevPeakNetUsdt > netPnlUsdt
+    ? prevPeakNetUsdt : netPnlUsdt;
+  const peakNetPnlPercent = pctOfEntry(peakNetPnlUsdt);
+
+  // RAW price % trigger (exact match with validated 2-year Tokocrypto BTC Swing backtest).
+  const rawPnlPercent = r4(Number((exitBid - entryPrice) * BigInt(1000000) / entryPrice) / 10000);
+  const peakRawPercent = prevPeakRawPct !== null && prevPeakRawPct !== undefined && Number.isFinite(prevPeakRawPct) && prevPeakRawPct > rawPnlPercent
+    ? r4(prevPeakRawPct) : rawPnlPercent;
+
+  const tpArmPct = exitCfg.tpArmRate * 100;
+  const trailPct = exitCfg.trailRate * 100;
+  const slPct = exitCfg.slRate * 100;
+  const trailingEnabled = trailPct > 0;
+  const trailingArmed = trailingEnabled && peakRawPercent >= tpArmPct;
+  let trailingFloorRawPercent = null;
   let trigger = null;
+
   if (!trailingEnabled) {
-    if (netPnlUsdt >= tpTargetUsdt) trigger = 'take_profit';
-    else if (netPnlUsdt <= -slTargetUsdt) trigger = 'stop_loss';
+    if (rawPnlPercent >= tpArmPct) trigger = 'take_profit';
+    else if (rawPnlPercent <= -slPct) trigger = 'stop_loss';
   } else if (trailingArmed) {
-    trailingFloorUsdt = peakNetPnlUsdt - entryUsdt * trailRate / SCALE;
-    if (netPnlUsdt <= trailingFloorUsdt) {
+    trailingFloorRawPercent = r4(peakRawPercent - trailPct);
+    if (rawPnlPercent <= trailingFloorRawPercent) {
       trigger = netPnlUsdt >= ZERO ? 'take_profit' : 'stop_loss';
     }
-  } else if (netPnlUsdt <= -slTargetUsdt) {
+  } else if (rawPnlPercent <= -slPct) {
     trigger = 'stop_loss';
   }
-  const pctOfEntry = usdt => r4(Number(usdt * BigInt(1000000) / entryUsdt) / 10000);
-  const netPnlPercent = pctOfEntry(netPnlUsdt);
-  const peakNetPnlPercent = pctOfEntry(peakNetPnlUsdt);
-  const trailingFloorPercent = trailingFloorUsdt === null ? null : pctOfEntry(trailingFloorUsdt);
+
   return {
     sellFeeRateStr, entryUsdt, entryPrice,
     grossProceeds, exitFee, netProceeds,
     netPnlUsdt, netPnlPercent,
     peakNetPnlUsdt, peakNetPnlPercent,
-    trailingArmed, trailingFloorUsdt, trailingFloorPercent,
-    trailRateStr, trigger,
+    rawPnlPercent, peakRawPercent,
+    trailingArmed, trailingFloorRawPercent,
+    trigger,
   };
 }
 
-function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, market, modelId, prevPeakUsdt) {
-  const check = positionCheck(session, balances, entry, market.bid, prevPeakUsdt);
+function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, entry, targets, book, exitExec, modelId, prevPeakRawPct, prevPeakNetUsdt) {
+  const check = positionCheck(
+    Object.assign({ sell_fee_rate: session.sell_fee_rate }, targets),
+    balances, entry, exitExec.vwap, prevPeakRawPct, prevPeakNetUsdt
+  );
   const meta = Object.assign({}, indicators, {
     position_mode: 'holding',
+    exit_basis: 'raw_price',
     entry_usdt: formatDecimal(check.entryUsdt),
     entry_price: formatDecimal(check.entryPrice),
+    entry_binance_price_usdt: entry.binance_price_usdt ? Number(entry.binance_price_usdt) : null,
     entry_at: entry.quote_observed_at || entry.candle_close_at,
-    take_profit_percent: Number(session.take_profit_percent),
-    trailing_stop_percent: Number(check.trailRateStr),
-    stop_loss_percent: Number(session.stop_loss_percent),
+    atr_4h_percent: targets.atr4hPct,
+    atr_tp_arm_percent: r4(targets.tpArmRate),
+    atr_trail_percent: r4(targets.trailRate),
+    atr_sl_percent: r4(targets.slRate),
+    take_profit_percent: r4(targets.tpArmRate),
+    trailing_stop_percent: r4(targets.trailRate),
+    stop_loss_percent: r4(targets.slRate),
+    raw_pnl_percent: check.rawPnlPercent,
+    peak_raw_percent: check.peakRawPercent,
+    trailing_floor_raw_percent: check.trailingFloorRawPercent,
     net_pnl_usdt: formatSignedDecimal(check.netPnlUsdt),
     net_pnl_percent: check.netPnlPercent,
     peak_net_pnl_usdt: formatSignedDecimal(check.peakNetPnlUsdt),
     peak_net_pnl_percent: check.peakNetPnlPercent,
     trailing_armed: check.trailingArmed,
-    trailing_floor_percent: check.trailingFloorPercent,
+    trailing_floor_percent: check.trailingFloorRawPercent,
     exit_trigger: check.trigger,
   });
 
@@ -1064,13 +1170,12 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
     selected_signal: null,
     action: check.trigger ? 'SELL' : 'HOLD',
     trade_fraction: check.trigger ? '1' : null,
-    market: {
-      bid_price: formatDecimal(market.bid),
-      ask_price: formatDecimal(market.ask),
-      mark_price: formatDecimal(market.mark),
-    },
-    mark_price: formatDecimal(market.mark),
-    quote_observed_at: market.observedAt,
+    market: formatBookMarket(book, null, {
+      vwap_exit_bid: formatDecimal(exitExec.vwap),
+      slippage_percent: exitExec.slippagePercent,
+    }),
+    mark_price: formatDecimal(book.mark),
+    quote_observed_at: book.observedAt,
     cash_before: formatDecimal(balances.cash),
     asset_before: formatDecimal(balances.asset),
     cash_after: formatDecimal(balances.cash),
@@ -1078,11 +1183,11 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
   };
 
   if (check.trigger) {
-    // Paper-only full exit sells the exact held asset so buy-fee dust cannot keep the pair locked.
-    row.fill_price = formatDecimal(market.bid);
+    // Full 100% exit at exact orderbook bid VWAP so buy-fee dust never locks the pair.
+    row.fill_price = formatDecimal(exitExec.vwap);
     row.quantity_asset = formatDecimal(balances.asset);
     row.notional_usdt = formatDecimal(check.grossProceeds);
-    row.fee_asset = 'USDT';
+    row.fee_asset = CONFIG.QUOTE_ASSET;
     row.fee_rate = check.sellFeeRateStr;
     row.fee_amount = formatDecimal(check.exitFee);
     row.cash_after = formatDecimal(balances.cash + check.grossProceeds - check.exitFee);
@@ -1091,8 +1196,85 @@ function evaluatePosition(session, symbol, candleCloseAt, indicators, balances, 
   return row;
 }
 
+function buildBuyRun(session, symbol, candleCloseAt, indicators, balances, answer, requiredEntryNum, book, rules) {
+  const cash = balances.cash;
+  const asset = balances.asset;
+  const buyDec = decimal(answer.buy.toFixed(12));
+  const reqDec = decimal(requiredEntryNum.toFixed(12));
+  const row = {
+    session_id: session.id,
+    candle_close_at: candleCloseAt,
+    symbol: symbol,
+    rotation: null,
+    model_id: answer.model || CONFIG.MODEL,
+    openrouter_cost_usd: answer.cost,
+    indicators: indicators,
+    buy_probability: answer.buy,
+    sell_probability: answer.sell,
+    selected_signal: answer.choice,
+    action: 'HOLD',
+    market: formatBookMarket(book, rules),
+    mark_price: formatDecimal(book.mark),
+    quote_observed_at: book.observedAt,
+    cash_before: formatDecimal(cash),
+    asset_before: formatDecimal(asset),
+    cash_after: formatDecimal(cash),
+    asset_after: formatDecimal(asset),
+  };
+
+  // Flat swing hunter only enters on qualifying BUY signals (never SKIPs on SELL while flat).
+  if (answer.choice !== 'BUY' || buyDec < reqDec) return row;
+
+  const minFraction = decimal(session.min_trade_fraction);
+  const maxFraction = decimal(session.max_trade_fraction);
+  const denom = SCALE - reqDec;
+  const fraction = denom > ZERO
+    ? minFraction + (buyDec - reqDec) * (maxFraction - minFraction) / denom
+    : maxFraction;
+  row.trade_fraction = formatDecimal(fraction);
+
+  const cashBudget = cash * fraction / SCALE;
+  const exec = walkAsksForCash(book.asks, cashBudget, cash, rules.step, book.ask);
+  row.market = formatBookMarket(book, rules, {
+    vwap_entry_ask: formatDecimal(exec.fillPrice),
+    slippage_percent: exec.slippagePercent,
+  });
+
+  let reason = null;
+  if (cash === ZERO) reason = 'no_cash';
+  else if (exec.quantity === ZERO || exec.quantity < rules.minQty) reason = 'below_minimum_quantity';
+  else if (exec.notional < decimal(session.minimum_trade_usdt)) reason = 'below_minimum_trade';
+  else if (exec.notional < rules.minNotional) reason = 'below_exchange_minimum_notional';
+  else if (exec.quantity > rules.maxQty) reason = 'above_exchange_maximum_quantity';
+  else if (rules.maxNotional !== null && exec.notional > rules.maxNotional) {
+    reason = 'above_exchange_maximum_notional';
+  }
+  if (reason) {
+    row.action = 'SKIP';
+    row.skip_reason = reason;
+    return row;
+  }
+
+  const buyFeeRateStr = String(session.buy_fee_rate);
+  const fee = exec.quantity * decimal(buyFeeRateStr) / SCALE;
+  row.action = 'BUY';
+  row.fill_price = formatDecimal(exec.fillPrice);
+  row.quantity_asset = formatDecimal(exec.quantity);
+  row.notional_usdt = formatDecimal(exec.notional);
+  row.fee_rate = buyFeeRateStr;
+  row.fee_asset = CONFIG.BASE_ASSET;
+  row.fee_amount = formatDecimal(fee);
+  row.cash_after = formatDecimal(cash - exec.notional);
+  row.asset_after = formatDecimal(asset + exec.quantity - fee);
+  return row;
+}
+
+// =============================================================================
+// Multi-Timeframe Blending, Candles, Indicators & Gemini Decision API
+// =============================================================================
+
 function shouldConfirmHigherTimeframe(primaryBuy, threshold) {
-  if (!CONFIG.CONFIRM_TIMEFRAME || CONFIG.CONFIRM_TIMEFRAME === CONFIG.TIMEFRAME) return false;
+  if (!CONFIG.CONFIRM_TIMEFRAME || CONFIG.CONFIRM_TIMEFRAME === CONFIG.PRIMARY_TIMEFRAME) return false;
   if (!Number.isFinite(primaryBuy) || !Number.isFinite(threshold)) return false;
   const minPrimaryBuy = (threshold - CONFIG.CONFIRM_WEIGHT) / CONFIG.PRIMARY_WEIGHT;
   return primaryBuy >= minPrimaryBuy - 1e-12;
@@ -1114,93 +1296,84 @@ function blendDecisionAnswers(primary, confirm) {
 }
 
 function candleIntervalMs(timeframe) {
-  const intervals = { '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000 };
+  const intervals = {
+    '5m': 300000,
+    '15m': 900000,
+    '30m': 1800000,
+    '1h': 3600000,
+    '4h': 14400000,
+    '12h': 43200000,
+    '1d': 86400000,
+  };
   if (!intervals[timeframe]) throw new Error('Unsupported timeframe: ' + timeframe);
   return intervals[timeframe];
 }
 
-function parseCandleSnapshot(raw, observedAt, timeframe, allowShort) {
+function latestCandleTime(symbol, timeframe) {
   const tf = timeframe || CONFIG.TIMEFRAME;
   const interval = candleIntervalMs(tf);
-  const minBars = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_MIN_BARS : 300;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=1`);
+    const observedAt = Date.now();
+    if (!Array.isArray(raw) || !raw.length) throw new Error('Binance klines were empty');
+    const expectedOpen = Math.floor(observedAt / interval) * interval;
+    const k = raw[raw.length - 1];
+    const openTime = Number(k[0]), closeTime = Number(k[6]);
+    if (Number.isFinite(openTime) && Number.isFinite(closeTime) &&
+        openTime === expectedOpen && closeTime === openTime + interval - 1) {
+      return { openTime, closeTime, observedAt };
+    }
+    if (attempt < 2) Utilities.sleep(1500);
+  }
+  throw new Error(`Latest ${tf} candle timestamp is unavailable`);
+}
+
+function parseBars(raw, interval) {
   if (!Array.isArray(raw)) throw new Error('Binance klines were not an array');
-  const expectedOpen = Math.floor(observedAt / interval) * interval;
-  // Binance's final kline is the current candle; include its OHLC snapshot.
   const bars = raw.map(k => ({
     openTime: Number(k[0]), closeTime: Number(k[6]),
     high: Number(k[2]), low: Number(k[3]), close: Number(k[4]),
   }));
-  // A recent listing can identify the candle for a forced exit, even if
-  // it lacks the bars required for indicators and a model decision.
-  if ((bars.length >= minBars || (allowShort && bars.length > 0)) &&
-      bars[bars.length - 1].openTime === expectedOpen &&
-      bars.every(k => Number.isFinite(k.close) && Number.isFinite(k.high) &&
-        Number.isFinite(k.low) && Number.isFinite(k.openTime) &&
-        k.low > 0 && k.high >= k.low && k.close >= k.low && k.close <= k.high &&
-        k.closeTime === k.openTime + interval - 1) &&
-      bars.every((k, i) => i === 0 || k.openTime === bars[i - 1].openTime + interval)) {
-    return { bars: bars, observedAt: observedAt };
-  }
-  return null;
+  const valid = bars.every((k, i) =>
+    Number.isFinite(k.close) && Number.isFinite(k.high) &&
+    Number.isFinite(k.low) && Number.isFinite(k.openTime) &&
+    k.low > 0 && k.high >= k.low && k.close >= k.low && k.close <= k.high &&
+    k.closeTime === k.openTime + interval - 1 &&
+    (i === 0 || k.openTime === bars[i - 1].openTime + interval)
+  );
+  return valid ? bars : null;
 }
 
-function candleSnapshot(symbol, timeframe) {
+function candleSnapshot(symbol, timeframe, allowShort) {
   const tf = timeframe || CONFIG.TIMEFRAME;
-  const limit = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_CANDLE_COUNT : CONFIG.CANDLE_COUNT;
+  const interval = candleIntervalMs(tf);
   for (let attempt = 0; attempt < 3; attempt++) {
-    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}` +
-      `&interval=${tf}&limit=${limit}`);
-    const parsed = parseCandleSnapshot(raw, Date.now(), tf, attempt === 2);
-    if (parsed) return parsed;
+    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=${CONFIG.CANDLE_COUNT}`);
+    const observedAt = Date.now();
+    const expectedOpen = Math.floor(observedAt / interval) * interval;
+    const bars = parseBars(raw, interval);
+    if (bars && (bars.length >= CONFIG.MIN_INDICATOR_BARS || (allowShort && bars.length > 0)) &&
+        bars[bars.length - 1].openTime === expectedOpen) {
+      return { bars, observedAt };
+    }
     if (attempt < 2) Utilities.sleep(1500);
   }
   throw new Error(`Latest ${tf} candle snapshot is unavailable`);
 }
 
-function candleSnapshotsBatch(symbols, timeframe) {
-  if (!symbols.length) return [];
-  const tf = timeframe || CONFIG.TIMEFRAME;
-  if (symbols.length === 1 || typeof UrlFetchApp === 'undefined' ||
-      typeof UrlFetchApp.fetchAll !== 'function') {
-    return symbols.map(sym => {
-      try { return { ok: true, data: candleSnapshot(sym, tf) }; }
-      catch (error) { return { ok: false, error: error }; }
-    });
-  }
-  const limit = tf === CONFIG.CONFIRM_TIMEFRAME ? CONFIG.CONFIRM_CANDLE_COUNT : CONFIG.CANDLE_COUNT;
-  const results = new Array(symbols.length);
-  let pending = symbols.map((_, idx) => idx);
-  for (let attempt = 0; attempt < 3 && pending.length; attempt++) {
-    const paths = pending.map(idx =>
-      `/api/v3/klines?symbol=${encodeURIComponent(symbols[idx])}&interval=${tf}&limit=${limit}`
-    );
-    const batch = binanceJsonBatch(paths);
+function closedCandleSnapshot(symbol, timeframe, limit, minBars) {
+  const interval = candleIntervalMs(timeframe);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const raw = binanceJson(`/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${timeframe}&limit=${limit}`);
     const observedAt = Date.now();
-    const nextPending = [];
-    for (let i = 0; i < pending.length; i++) {
-      const idx = pending[i];
-      const res = batch[i];
-      if (!res.ok) {
-        results[idx] = res;
-        continue;
-      }
-      try {
-        const parsed = parseCandleSnapshot(res.data, observedAt, tf, attempt === 2);
-        if (parsed) {
-          results[idx] = { ok: true, data: parsed };
-        } else if (attempt < 2) {
-          nextPending.push(idx);
-        } else {
-          results[idx] = { ok: false, error: new Error(`Latest ${tf} candle snapshot is unavailable`) };
-        }
-      } catch (error) {
-        results[idx] = { ok: false, error: error };
-      }
+    const bars = parseBars(raw, interval);
+    if (bars && bars.length) {
+      const closed = bars[bars.length - 1].closeTime >= observedAt ? bars.slice(0, -1) : bars;
+      if (closed.length >= minBars) return { bars: closed, observedAt };
     }
-    pending = nextPending;
-    if (pending.length) Utilities.sleep(1500);
+    if (attempt < 2) Utilities.sleep(1500);
   }
-  return results;
+  throw new Error(`Closed ${timeframe} candles unavailable for ${symbol}`);
 }
 
 function r4(value) {
@@ -1212,11 +1385,8 @@ function calculateEMA(closes, span) {
   const alpha = 2 / (span + 1);
   const ema = [];
   closes.forEach((price, i) => {
-    if (i === 0) {
-      ema.push(price);
-    } else {
-      ema.push(alpha * price + (1 - alpha) * ema[i - 1]);
-    }
+    if (i === 0) ema.push(price);
+    else ema.push(alpha * price + (1 - alpha) * ema[i - 1]);
   });
   return ema;
 }
@@ -1239,6 +1409,25 @@ function calculateRMA(values, period) {
     result[i] = average;
   }
   return result;
+}
+
+function calculateAtrPercent(bars, period) {
+  const p = period || CONFIG.ATR_PERIOD;
+  if (!Array.isArray(bars) || bars.length < p + 2) {
+    throw new Error(`Not enough bars to compute ATR(${p})`);
+  }
+  const tr = new Array(bars.length).fill(null);
+  for (let i = 1; i < bars.length; i++) {
+    const h = bars[i].high, l = bars[i].low, pc = bars[i - 1].close;
+    tr[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+  }
+  const atr = calculateRMA(tr, p);
+  const lastAtr = atr[atr.length - 1];
+  const lastClose = bars[bars.length - 1].close;
+  if (!Number.isFinite(lastAtr) || !Number.isFinite(lastClose) || lastClose <= 0) {
+    throw new Error('ATR calculation produced a non-finite value');
+  }
+  return (lastAtr / lastClose) * 100;
 }
 
 function calculateRSI(closes, period) {
@@ -1268,7 +1457,6 @@ function calculateMACD(closes, fast, slow, signal) {
   return { macdLine, signalLine, histogram };
 }
 
-// EMA starting from first value (for signal line over MACD)
 function calculateEMAFromArray(arr, span) {
   const alpha = 2 / (span + 1);
   const ema = [];
@@ -1280,45 +1468,17 @@ function calculateEMAFromArray(arr, span) {
 }
 
 function calculateBollingerBands(closes, period = 20, multiplier = 2) {
-  if (closes.length < period) {
-    return null;
-  }
-
+  if (closes.length < period) return null;
   const window = closes.slice(-period);
-
-  const middle =
-    window.reduce((sum, value) => sum + value, 0) / period;
-
-  const variance =
-    window.reduce(
-      (sum, value) => sum + Math.pow(value - middle, 2),
-      0
-    ) / period;
-
+  const middle = window.reduce((sum, value) => sum + value, 0) / period;
+  const variance = window.reduce((sum, value) => sum + Math.pow(value - middle, 2), 0) / period;
   const standardDeviation = Math.sqrt(variance);
-
   const upper = middle + multiplier * standardDeviation;
   const lower = middle - multiplier * standardDeviation;
-
   const currentPrice = closes[closes.length - 1];
-
-  const percentB =
-    upper === lower
-      ? 0.5
-      : (currentPrice - lower) / (upper - lower);
-
-  const bandwidthPercent =
-    middle === 0
-      ? 0
-      : ((upper - lower) / middle) * 100;
-
-  return {
-    middle,
-    upper,
-    lower,
-    percentB,
-    bandwidthPercent
-  };
+  const percentB = upper === lower ? 0.5 : (currentPrice - lower) / (upper - lower);
+  const bandwidthPercent = middle === 0 ? 0 : ((upper - lower) / middle) * 100;
+  return { middle, upper, lower, percentB, bandwidthPercent };
 }
 
 function calculateADX(highs, lows, closes, period) {
@@ -1326,19 +1486,16 @@ function calculateADX(highs, lows, closes, period) {
   const plusDM = new Array(n).fill(null);
   const minusDM = new Array(n).fill(null);
   const tr = new Array(n).fill(null);
-
   for (let i = 1; i < n; i++) {
     const upMove = highs[i] - highs[i - 1];
     const downMove = lows[i - 1] - lows[i];
     plusDM[i] = (upMove > downMove && upMove > 0) ? upMove : 0;
     minusDM[i] = (downMove > upMove && downMove > 0) ? downMove : 0;
-
     const tr1 = highs[i] - lows[i];
     const tr2 = Math.abs(highs[i] - closes[i - 1]);
     const tr3 = Math.abs(lows[i] - closes[i - 1]);
     tr[i] = Math.max(tr1, tr2, tr3);
   }
-
   const atr = calculateRMA(tr, period);
   const smoothedPlus = calculateRMA(plusDM, period);
   const smoothedMinus = calculateRMA(minusDM, period);
@@ -1347,7 +1504,6 @@ function calculateADX(highs, lows, closes, period) {
   const dx = new Array(n).fill(null);
   let lastPlus = null, lastMinus = null;
   for (let i = period; i < n; i++) {
-    // TradingView's DMI uses fixnan for DI and 1 when their sum is zero.
     const nextPlus = 100 * smoothedPlus[i] / atr[i];
     const nextMinus = 100 * smoothedMinus[i] / atr[i];
     if (Number.isFinite(nextPlus)) lastPlus = nextPlus;
@@ -1358,13 +1514,10 @@ function calculateADX(highs, lows, closes, period) {
     const sum = lastPlus + lastMinus;
     dx[i] = Math.abs(lastPlus - lastMinus) / (sum === 0 ? 1 : sum);
   }
-  const adxArr = calculateRMA(dx, period).map(value =>
-    value === null ? null : 100 * value);
+  const adxArr = calculateRMA(dx, period).map(value => (value === null ? null : 100 * value));
   return { adx: adxArr, plusDI, minusDI };
 }
 
-// Preserve at least four decimal places of precision and retain small price
-// movements on low-priced pairs. Dimensionless indicators still use r4.
 function priceValue(value) {
   if (!Number.isFinite(value)) throw new Error('Indicator is not finite');
   return Math.abs(value) >= 10000 ? r4(value) : Number(value.toPrecision(9));
@@ -1404,12 +1557,11 @@ function technicalPayload(bars, symbol, timeframe) {
 
 function buildDecisionRequest(props, indicators) {
   const symbol = indicators.instrument;
-  const asset = symbol.slice(0, -4); // All selected pairs are quoted in USDT.
+  const asset = symbol.endsWith('USDT') ? symbol.slice(0, -4) : CONFIG.BASE_ASSET;
   const tf = indicators.timeframe || CONFIG.TIMEFRAME;
   const state = {
     data_structure: 'Fields ending _last_N are chronological lists: oldest first, newest last.',
-    context: `Indicators derived from ${tf} Binance ${symbol} spot candles. ` +
-      'Use only the provided values.',
+    context: `Indicators derived from ${tf} Binance ${symbol} spot candles. Use only the provided values.`,
     field_descriptions: {
       price_last_14: 'Closing prices of the last 14 candles, oldest to newest.',
       ema_20: 'Latest EMA(20), a short-horizon trend baseline.',
@@ -1454,7 +1606,6 @@ function buildDecisionRequest(props, indicators) {
 }
 
 function parseDecisionResult(result) {
-  // Store the reported charge, including zero. Missing usage stays unknown.
   const reportedCost = result && result.usage && result.usage.cost;
   const cost = typeof reportedCost === 'number' && Number.isFinite(reportedCost) &&
     reportedCost >= 0 ? reportedCost : null;
@@ -1476,7 +1627,9 @@ function parseDecisionResult(result) {
     throw error;
   }
   return {
-    choice: buy >= sell ? 'BUY' : 'SELL', buy: buy, sell: sell,
+    choice: buy >= sell ? 'BUY' : 'SELL',
+    buy: buy,
+    sell: sell,
     model: model,
     cost: cost,
   };
@@ -1487,154 +1640,9 @@ function askDecisionModel(props, indicators) {
   return parseDecisionResult(requestJson(req.url, req.options));
 }
 
-function askDecisionModelsBatch(props, indicatorList) {
-  if (!indicatorList.length) return [];
-  if (indicatorList.length === 1 || typeof UrlFetchApp === 'undefined' ||
-      typeof UrlFetchApp.fetchAll !== 'function') {
-    return indicatorList.map(ind => {
-      try { return { ok: true, data: askDecisionModel(props, ind) }; }
-      catch (error) { return { ok: false, error: error }; }
-    });
-  }
-  const batch = requestJsonBatch(indicatorList.map(ind => buildDecisionRequest(props, ind)));
-  return batch.map(res => {
-    if (!res.ok) return res;
-    try { return { ok: true, data: parseDecisionResult(res.data) }; }
-    catch (error) { return { ok: false, error: error }; }
-  });
-}
-
-function freshMarket(instrument, cachedSymbol) {
-  const pair = encodeURIComponent(instrument);
-  const book = binanceJson(`/api/v3/ticker/bookTicker?symbol=${pair}`);
-  const last = binanceJson(`/api/v3/ticker/price?symbol=${pair}`);
-  let symbol = cachedSymbol;
-  if (!symbol) {
-    const exchange = binanceJson(`/api/v3/exchangeInfo?symbol=${pair}`);
-    symbol = exchange.symbols && exchange.symbols[0];
-  }
-  if (!symbol || symbol.symbol !== instrument || symbol.status !== 'TRADING' ||
-      !symbol.isSpotTradingAllowed || symbol.quoteAsset !== 'USDT' ||
-      book.symbol !== instrument || last.symbol !== instrument) {
-    throw new Error('Invalid or unavailable spot market for ' + instrument);
-  }
-  const filters = symbol.filters || [];
-  const lot = filters.find(f => f.filterType === 'LOT_SIZE');
-  const marketLot = filters.find(f => f.filterType === 'MARKET_LOT_SIZE');
-  if (!lot || !marketLot) throw new Error('Missing Binance quantity filters');
-  const bid = decimal(book.bidPrice), ask = decimal(book.askPrice);
-  const mark = decimal(last.price);
-  if (bid <= ZERO || ask < bid || mark <= ZERO) throw new Error('Bad Binance price');
-
-  const steps = [lot.stepSize, marketLot.stepSize].map(decimal).filter(v => v > ZERO);
-  if (!steps.length) throw new Error('Missing Binance quantity step');
-  const step = steps.reduce((a, b) => lcm(a, b));
-  const minQty = maxBig(decimal(lot.minQty), decimal(marketLot.minQty));
-  const maxCandidates = [lot.maxQty, marketLot.maxQty].map(decimal).filter(v => v > ZERO);
-  const maxQty = maxCandidates.reduce((a, b) => minBig(a, b));
-  const notionals = filters.filter(f => ['NOTIONAL', 'MIN_NOTIONAL'].includes(f.filterType));
-  let minNotional = ZERO, maxNotional = null;
-  let filterPrice = mark;
-  for (const f of notionals) {
-    const applyMin = f.filterType === 'MIN_NOTIONAL' ? f.applyToMarket : f.applyMinToMarket;
-    const applyMax = f.filterType === 'NOTIONAL' && f.applyMaxToMarket;
-    if (!applyMin && !applyMax) continue;
-    const minutes = Number(f.avgPriceMins || 0);
-    if (minutes > 0) {
-      const avg = binanceJson(`/api/v3/avgPrice?symbol=${pair}`);
-      if (Number(avg.mins) !== minutes) throw new Error('Binance average-price window differs from filter');
-      filterPrice = decimal(avg.price);
-    }
-    if (applyMin) minNotional = maxBig(minNotional, decimal(f.minNotional));
-    if (applyMax && decimal(f.maxNotional) > ZERO) {
-      const limit = decimal(f.maxNotional);
-      maxNotional = maxNotional === null ? limit : minBig(maxNotional, limit);
-    }
-  }
-  return {
-    baseAsset: symbol.baseAsset, bid, ask, mark, filterPrice, step, minQty, maxQty,
-    minNotional, maxNotional,
-    observedAt: new Date().toISOString(),
-  };
-}
-
-function buildRun(session, candleCloseAt, indicators, balances, answer, market) {
-  const cash = balances.cash, asset = balances.asset;
-  const winning = decimal(Math.max(answer.buy, answer.sell).toFixed(12));
-  const threshold = decimal(session.probability_threshold);
-  const row = {
-    session_id: session.id,
-    candle_close_at: candleCloseAt,
-    symbol: indicators.instrument,
-    model_id: answer.model || CONFIG.MODEL,
-    openrouter_cost_usd: answer.cost,
-    indicators: indicators,
-    buy_probability: answer.buy,
-    sell_probability: answer.sell,
-    selected_signal: answer.choice,
-    action: 'HOLD',
-    market: {
-      bid_price: formatDecimal(market.bid), ask_price: formatDecimal(market.ask),
-      mark_price: formatDecimal(market.mark),
-      filter_price: formatDecimal(market.filterPrice),
-      quantity_step: formatDecimal(market.step),
-      min_quantity: formatDecimal(market.minQty),
-      max_quantity: formatDecimal(market.maxQty),
-      min_notional: formatDecimal(market.minNotional),
-      max_notional: market.maxNotional === null ? null : formatDecimal(market.maxNotional),
-    },
-    mark_price: formatDecimal(market.mark),
-    quote_observed_at: market.observedAt,
-    cash_before: formatDecimal(cash), asset_before: formatDecimal(asset),
-    cash_after: formatDecimal(cash), asset_after: formatDecimal(asset),
-  };
-  if (winning < threshold) return row;
-  const minFraction = decimal(session.min_trade_fraction);
-  const maxFraction = decimal(session.max_trade_fraction);
-  const fraction = minFraction +
-    (winning - threshold) * (maxFraction - minFraction) / (SCALE - threshold);
-  row.trade_fraction = formatDecimal(fraction);
-  const buy = answer.choice === 'BUY';
-  const price = buy ? market.ask : market.bid;
-  const target = buy ? (cash * fraction / SCALE) * SCALE / price : asset * fraction / SCALE;
-  const quantity = target / market.step * market.step;
-  const notional = price * quantity / SCALE;
-  const filterNotional = market.filterPrice * quantity / SCALE;
-  let reason = null;
-  if (buy && cash === ZERO) reason = 'no_cash';
-  else if (!buy && asset === ZERO) reason = 'no_asset';
-  else if (quantity === ZERO || quantity < market.minQty) reason = 'below_minimum_quantity';
-  else if (notional < decimal(session.minimum_trade_usdt)) reason = 'below_minimum_trade';
-  else if (filterNotional < market.minNotional) reason = 'below_exchange_minimum_notional';
-  else if (quantity > market.maxQty) reason = 'above_exchange_maximum_quantity';
-  else if (market.maxNotional !== null && filterNotional > market.maxNotional) {
-    reason = 'above_exchange_maximum_notional';
-  }
-  if (reason) {
-    row.action = 'SKIP'; row.skip_reason = reason;
-    return row;
-  }
-  const buyFeeRateStr = session.buy_fee_rate;
-  const sellFeeRateStr = session.sell_fee_rate;
-  row.action = answer.choice;
-  row.fill_price = formatDecimal(price);
-  row.quantity_asset = formatDecimal(quantity);
-  row.notional_usdt = formatDecimal(notional);
-  if (buy) {
-    const fee = quantity * decimal(buyFeeRateStr) / SCALE;
-    row.fee_rate = buyFeeRateStr;
-    row.fee_asset = market.baseAsset; row.fee_amount = formatDecimal(fee);
-    row.cash_after = formatDecimal(cash - notional);
-    row.asset_after = formatDecimal(asset + quantity - fee);
-  } else {
-    const fee = notional * decimal(sellFeeRateStr) / SCALE;
-    row.fee_rate = sellFeeRateStr;
-    row.fee_asset = 'USDT'; row.fee_amount = formatDecimal(fee);
-    row.cash_after = formatDecimal(cash + notional - fee);
-    row.asset_after = formatDecimal(asset - quantity);
-  }
-  return row;
-}
+// =============================================================================
+// Exact 24-Decimal Fixed-Point BigInt Utilities
+// =============================================================================
 
 function formatSignedDecimal(value) {
   return value < ZERO ? '-' + formatDecimal(-value) : formatDecimal(value);
@@ -1649,7 +1657,7 @@ function signedDecimal(value) {
 function decimal(value) {
   const text = String(value);
   const match = /^(\d+)(?:\.(\d+))?$/.exec(text);
-  if (!match) throw new Error('Invalid decimal value');
+  if (!match) throw new Error('Invalid decimal value: ' + text);
   const fraction = (match[2] || '').replace(/0+$/, '');
   if (fraction.length > 24) throw new Error('Decimal precision exceeds 24 places');
   return BigInt(match[1]) * SCALE + BigInt((fraction + '0'.repeat(24)).slice(0, 24));
@@ -1662,12 +1670,6 @@ function formatDecimal(value) {
   return fraction ? `${whole}.${fraction}` : String(whole);
 }
 
-function gcd(a, b) {
-  while (b !== ZERO) { const t = a % b; a = b; b = t; }
-  return a;
-}
-function lcm(a, b) { return a / gcd(a, b) * b; }
-function minBig(a, b) { return a < b ? a : b; }
 function maxBig(a, b) { return a > b ? a : b; }
 function stageError(code, error) {
   const result = new Error(error.message);

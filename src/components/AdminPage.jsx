@@ -2,21 +2,26 @@ import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle, ArrowLeft, ChartNoAxesCombined, Check, CheckCircle2, Copy, Eye, EyeOff, KeyRound, Lock, LogOut, RefreshCw, RotateCcw, Save, ShieldCheck, SlidersHorizontal } from 'lucide-react'
 import { ADMIN_TABLE, configurationError, getAdminSupabase, RUN_TABLE, SESSION_TABLE } from '../lib/supabase'
 import { isSettingsDirty, sessionToSettingsForm, validateNewSession, validateSessionSettings } from '../lib/adminSettings'
-import { baseAsset, dateTime, money, number } from '../lib/portfolio'
+import { baseAsset, dateTime, isIdrSession, money, number, quoteCurrency } from '../lib/portfolio'
 
-const SESSION_FIELDS = 'id,name,started_at,timeframe,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,buy_fee_rate,sell_fee_rate,take_profit_percent,trailing_stop_percent,stop_loss_percent'
+const SESSION_FIELDS = 'id,name,started_at,timeframe,quote_currency,initial_cash_usdt,probability_threshold,min_trade_fraction,max_trade_fraction,minimum_trade_usdt,buy_fee_rate,sell_fee_rate,take_profit_percent,trailing_stop_percent,stop_loss_percent'
 const CONFIDENCE_PRESETS = ['70', '72', '73', '74', '75', '76', '78']
-const SNIPER_V3_1_PRESET = {
+const TOKOCRYPTO_SWING_PRESET = {
   probabilityThresholdPct: '75',
   minTradePct: '50',
   maxTradePct: '75',
-  takeProfitPct: '2',
-  trailingStopPct: '1',
-  stopLossPct: '2',
+  takeProfitPct: '3',
+  trailingStopPct: '1.5',
+  stopLossPct: '2.5',
+  buyFeePct: '0.2222',
+  sellFeePct: '0.4322',
 }
 
 function friendlyError(error) {
   const msg = error?.message || 'Request failed.'
+  if (/quote_currency/i.test(msg)) {
+    return 'Database does not have quote_currency yet. Run supabase/migrations/20270102180000_tokocrypto_btc_swing.sql in Supabase first.'
+  }
   if (/trailing_stop_percent/i.test(msg)) {
     return 'Database does not have trailing_stop_percent yet. Run supabase/migrations/20261231090000_trailing_tp.sql in Supabase first.'
   }
@@ -67,7 +72,7 @@ export default function AdminPage({ onBack }) {
   const [saveNotice, setSaveNotice] = useState(null)
   const [saveError, setSaveError] = useState(null)
 
-  const [freshForm, setFreshForm] = useState({ name: 'Gemini paper trading', initialCashUsdt: '1000' })
+  const [freshForm, setFreshForm] = useState({ name: 'Tokocrypto BTC Swing (IDR)', initialCashUsdt: '10000000' })
   const [confirmFresh, setConfirmFresh] = useState(false)
   const [creatingFresh, setCreatingFresh] = useState(false)
   const [freshNotice, setFreshNotice] = useState(null)
@@ -94,7 +99,8 @@ export default function AdminPage({ onBack }) {
       setSession(active)
       if (active) {
         setForm(sessionToSettingsForm(active))
-        setFreshForm(prev => ({ ...prev, name: active.name || 'Gemini paper trading' }))
+        const defaultCash = active.quote_currency === 'IDR' ? '10000000' : '1000'
+        setFreshForm({ name: active.name || 'Tokocrypto BTC Swing (IDR)', initialCashUsdt: String(active.initial_cash_usdt || defaultCash) })
         const { data: runs, error: rErr } = await client.from(RUN_TABLE)
           .select('id,symbol,action,candle_close_at,cash_after,asset_after,recorded_at')
           .eq('session_id', active.id)
@@ -196,6 +202,10 @@ export default function AdminPage({ onBack }) {
     setConfirmFresh(false)
   }
 
+  const currency = quoteCurrency(session, latest?.symbol)
+  const isIdr = isIdrSession(session, latest?.symbol)
+  const tf = session?.timeframe || '15m'
+  const fmtMoney = val => money(val, isIdr ? 0 : 2, currency)
   const validation = validateSessionSettings(form)
   const dirty = isSettingsDirty(form, session)
 
@@ -215,7 +225,7 @@ export default function AdminPage({ onBack }) {
       if (error) throw error
       setSession(data)
       setForm(sessionToSettingsForm(data))
-      setSaveNotice('Saved to Supabase. Entry rules apply on the next 5m flat run; TP/SL refreshes within 5m.')
+      setSaveNotice(`Saved to Supabase. Entry rules & ATR floors apply on the next ${tf} flat scan (open trades keep their entry-locked ATR levels).`)
     } catch (error) {
       setSaveError(friendlyError(error))
     } finally {
@@ -241,7 +251,8 @@ export default function AdminPage({ onBack }) {
       setForm(sessionToSettingsForm(data))
       setConfirmFresh(false)
       setSaveNotice(null)
-      setFreshNotice(`Started fresh ${money(data.initial_cash_usdt)} session. GAS will pick it up on the next 5m boundary.`)
+      const nextCurr = quoteCurrency(data)
+      setFreshNotice(`Started fresh ${money(data.initial_cash_usdt, nextCurr === 'IDR' ? 0 : 2, nextCurr)} session. GAS will pick it up on the next ${data.timeframe} boundary.`)
     } catch (error) {
       setFreshError(friendlyError(error))
     } finally {
@@ -374,13 +385,13 @@ export default function AdminPage({ onBack }) {
           <div>
             <span className="eyebrow">ACTIVE SESSION</span>
             <strong>{session.name}</strong>
-            <small>Started {dateTime(session.started_at)} UTC · {session.timeframe} entries · 1m exits</small>
+            <small>Started {dateTime(session.started_at)} UTC · {tf} scans · 1m exits · {currency}</small>
           </div>
           <div className="admin-status-pills">
             <span className={`admin-pill ${holdingAsset ? 'is-holding' : 'is-flat'}`}>
-              <span /> {holdingAsset ? `Holding ${holdingAsset}` : 'Flat in USDT'}
+              <span /> {holdingAsset ? `Holding ${holdingAsset}` : `Flat in ${currency}`}
             </span>
-            <span className="admin-pill">Start {money(session.initial_cash_usdt)}</span>
+            <span className="admin-pill">Start {fmtMoney(session.initial_cash_usdt)}</span>
           </div>
         </section>}
 
@@ -388,7 +399,7 @@ export default function AdminPage({ onBack }) {
           <div className="admin-card-head">
             <div>
               <h2>Live session tweaks</h2>
-              <p>Changes save straight to Supabase. Entry rules apply next 5m flat run; TP/SL refreshes within 5m.</p>
+              <p>Changes save straight to Supabase. Entry rules &amp; ATR floors apply on the next {tf} flat scan.</p>
             </div>
             <SlidersHorizontal size={18} className="admin-head-icon" />
           </div>
@@ -396,8 +407,8 @@ export default function AdminPage({ onBack }) {
           <div className="admin-preset-bar">
             <span>Quick load:</span>
             <button type="button" className="admin-preset"
-              onClick={() => { setForm(prev => ({ ...prev, ...SNIPER_V3_1_PRESET })); setSaveNotice(null); setSaveError(null); setConfirmFresh(false) }}>
-              Sniper v3.1 (75% · 50–75% · +2%/1% trail)
+              onClick={() => { setForm(prev => ({ ...prev, ...TOKOCRYPTO_SWING_PRESET })); setSaveNotice(null); setSaveError(null); setConfirmFresh(false) }}>
+              Tokocrypto BTC Swing (75%→70% · 50–75% · ATR floors 3/1.5/2.5%)
             </button>
           </div>
 
@@ -411,12 +422,12 @@ export default function AdminPage({ onBack }) {
           </div>}
 
           <div className="admin-section">
-            <span className="eyebrow">ENTRY SIGNAL</span>
-            <PercentField id="buy-confidence" label="Buy confidence threshold"
+            <span className="eyebrow">ENTRY SIGNAL (DYNAMIC OVER 12H GATE 70–80%)</span>
+            <PercentField id="buy-confidence" label="Base buy confidence (at 12h = 70%)"
               value={form.probabilityThresholdPct}
               onChange={v => updateField('probabilityThresholdPct', v)}
               error={validation.errors.probabilityThresholdPct}
-              hint="Minimum Gemini BUY probability required to open a trade (50%–99.9%).">
+              hint="Relaxes down by 5% (e.g. 75% → 70%) as closed 12h gate climbs from 70% to 80%.">
               <div className="admin-presets" aria-label="Quick confidence presets">
                 {CONFIDENCE_PRESETS.map(preset => (
                   <button key={preset} type="button"
@@ -430,11 +441,11 @@ export default function AdminPage({ onBack }) {
           </div>
 
           <div className="admin-section">
-            <span className="eyebrow">POSITION SIZING (% OF AVAILABLE CASH)</span>
+            <span className="eyebrow">POSITION SIZING (% OF AVAILABLE {currency})</span>
             <div className="admin-grid-2">
               <PercentField id="min-buy" label="Min buy size"
                 value={form.minTradePct} onChange={v => updateField('minTradePct', v)}
-                error={validation.errors.minTradePct} hint="At threshold confidence" />
+                error={validation.errors.minTradePct} hint="At dynamic entry bar" />
               <PercentField id="max-buy" label="Max buy size"
                 value={form.maxTradePct} onChange={v => updateField('maxTradePct', v)}
                 error={validation.errors.maxTradePct} hint="At 100% confidence" />
@@ -442,19 +453,19 @@ export default function AdminPage({ onBack }) {
           </div>
 
           <div className="admin-section">
-            <span className="eyebrow">DETERMINISTIC EXITS (NET AFTER FEES)</span>
+            <span className="eyebrow">{isIdr ? '4H ATR EXIT FLOORS (RAW PRICE %, LOCKED AT ENTRY)' : 'DETERMINISTIC EXITS (NET AFTER FEES)'}</span>
             <div className="admin-grid-2">
-              <PercentField id="take-profit" label="Take profit / arm"
+              <PercentField id="take-profit" label={isIdr ? 'TP arm floor (2× ATR)' : 'Take profit / arm'}
                 value={form.takeProfitPct} onChange={v => updateField('takeProfitPct', v)}
-                error={validation.errors.takeProfitPct} hint="Arms trailing (or exits if trail is 0%)" />
-              <PercentField id="stop-loss" label="Stop loss"
+                error={validation.errors.takeProfitPct} hint={isIdr ? 'Actual = max(floor, 2.0 × 4h ATR)' : 'Arms trailing (or exits if trail is 0%)'} />
+              <PercentField id="stop-loss" label={isIdr ? 'Stop loss floor (1.5× ATR)' : 'Stop loss'}
                 value={form.stopLossPct} onChange={v => updateField('stopLossPct', v)}
-                error={validation.errors.stopLossPct} hint="Fixed net loss trigger (−%)" />
+                error={validation.errors.stopLossPct} hint={isIdr ? 'Actual = max(floor, 1.5 × 4h ATR)' : 'Fixed net loss trigger (−%)'} />
             </div>
-            <PercentField id="trailing-stop" label="Trailing stop pullback"
+            <PercentField id="trailing-stop" label={isIdr ? 'Trailing floor (1× ATR)' : 'Trailing stop pullback'}
               value={form.trailingStopPct} onChange={v => updateField('trailingStopPct', v)}
               error={validation.errors.trailingStopPct}
-              hint="0% = fixed TP; 1% = exit when net PnL drops 1% below peak after arming.">
+              hint={isIdr ? '0% = fixed TP; otherwise actual = max(floor, 1.0 × 4h ATR) behind peak raw %.' : '0% = fixed TP; 1% = exit when net PnL drops 1% below peak after arming.'}>
               <div className="admin-presets" aria-label="Quick trailing stop presets">
                 {[['0', '0% (Fixed)'], ['1', '1%'], ['1.5', '1.5%'], ['2', '2%']].map(([val, label]) => (
                   <button key={val} type="button"
@@ -468,14 +479,14 @@ export default function AdminPage({ onBack }) {
           </div>
 
           <div className="admin-section">
-            <span className="eyebrow">SIMULATED SPOT FEES</span>
+            <span className="eyebrow">{isIdr ? 'TOKOCRYPTO IDR TAKER FEES & TAX (SPREAD/SLIPPAGE LIVE)' : 'SIMULATED SPOT FEES'}</span>
             <div className="admin-grid-2">
               <PercentField id="buy-fee" label="Buy fee"
                 value={form.buyFeePct} onChange={v => updateField('buyFeePct', v)}
-                error={validation.errors.buyFeePct} hint="Default 0.1%" />
+                error={validation.errors.buyFeePct} hint={isIdr ? '0.2222% (0.20% + 0.0222% CFX, 0% tax)' : 'Default 0.1%'} />
               <PercentField id="sell-fee" label="Sell fee"
                 value={form.sellFeePct} onChange={v => updateField('sellFeePct', v)}
-                error={validation.errors.sellFeePct} hint="Default 0.1%" />
+                error={validation.errors.sellFeePct} hint={isIdr ? '0.4322% (0.20% + 0.21% PPh + 0.0222% CFX)' : 'Default 0.1%'} />
             </div>
           </div>
 
@@ -518,15 +529,15 @@ export default function AdminPage({ onBack }) {
               </div>
               {freshValidation.errors.name && <p className="admin-field-error">{freshValidation.errors.name}</p>}
             </div>
-            <PercentField id="fresh-cash" label="Starting cash" suffix="USDT"
+            <PercentField id="fresh-cash" label="Starting cash" suffix={currency}
               value={freshForm.initialCashUsdt}
               onChange={v => { setFreshForm(prev => ({ ...prev, initialCashUsdt: v })); setConfirmFresh(false) }}
               error={freshValidation.errors.initialCashUsdt}
-              hint={`Timeframe locked to ${session?.timeframe || '5m'} to match GAS.`} />
+              hint={`Timeframe locked to ${tf} (${currency}) to match GAS.`} />
           </div>
 
           {holdingAsset && <p className="admin-warning-inline">
-            <AlertTriangle size={14} /> Bot is currently holding <strong>{holdingAsset}</strong> in the current session. Starting a fresh session switches GAS to 100% cash on the next 5m boundary.
+            <AlertTriangle size={14} /> Bot is currently holding <strong>{holdingAsset}</strong> in the current session. Starting a fresh session switches GAS to 100% {currency} on the next {tf} boundary.
           </p>}
 
           {!confirmFresh ? (
@@ -541,10 +552,10 @@ export default function AdminPage({ onBack }) {
             <div className="admin-confirm-box">
               <p>
                 Create <strong>{freshValidation.payload?.name}</strong> with{' '}
-                <strong>{money(freshValidation.payload?.initial_cash_usdt)}</strong>,{' '}
-                <strong>&ge;{form.probabilityThresholdPct}%</strong> confidence,{' '}
+                <strong>{fmtMoney(freshValidation.payload?.initial_cash_usdt)}</strong>,{' '}
+                <strong>&ge;{form.probabilityThresholdPct}%</strong> base confidence,{' '}
                 <strong>{form.minTradePct}–{form.maxTradePct}%</strong> buy size,{' '}
-                <strong>+{form.takeProfitPct}%{Number(form.trailingStopPct) > 0 ? ` (trail ${form.trailingStopPct}%)` : ''} / −{form.stopLossPct}%</strong> exits?
+                <strong>+{form.takeProfitPct}%{Number(form.trailingStopPct) > 0 ? ` (trail ${form.trailingStopPct}%)` : ''} / −{form.stopLossPct}%</strong> {isIdr ? 'ATR floors' : 'exits'}?
               </p>
               <div className="admin-actions-row">
                 <button type="button" className="subtle-button" disabled={creatingFresh}

@@ -135,7 +135,7 @@ export function makePlot(container, options, inspect) {
       const times = new Set(bars.map(b => b.time))
       const seen = new Set()
       const marks = []
-      for (const { time, action, price: fillRaw } of events) {
+      for (const { time, action, price: fillRaw, chartPrice } of events) {
         const id = time + action
         if (!times.has(time) || seen.has(id)) continue
         seen.add(id)
@@ -143,7 +143,7 @@ export function makePlot(container, options, inspect) {
         marks.push({ time, color: colors[action], position: buy ? 'belowBar' : 'aboveBar',
           shape: buy ? 'arrowUp' : sell ? 'arrowDown' : action === 'SKIP' ? 'square' : 'circle',
           size: buy || sell ? 1.2 : 0.6 })
-        const fill = Number(fillRaw)
+        const fill = Number(chartPrice ?? fillRaw)
         if ((buy || sell) && Number.isFinite(fill) && fill > 0) {
           marks.push({ time, color: '#f5f7fa', position: 'atPriceMiddle', price: fill, shape: 'circle', size: 0.55 })
         }
